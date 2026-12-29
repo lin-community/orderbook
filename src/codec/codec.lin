@@ -1,0 +1,682 @@
+//! Deterministic, zero-dependency binary codec for `BookSnapshot`, `BookEvent`,
+//! and `List[BookEvent]` with CRC32-IEEE integrity verification and strict bounds,
+//! truncation, enum-discriminant, limit, and trailing-byte validation.
+
+import orderbook.types {
+	BookError
+	BookEvent
+	BookSnapshot
+	CancelReason
+	Order
+	OrderStatus
+	OrderType
+	RejectReason
+	Side
+	StpMode
+	TimeInForce
+}
+
+const MAGIC_0: U8 = b'O'
+const MAGIC_1: U8 = b'B'
+const MAGIC_2: U8 = b'K'
+const MAGIC_3: U8 = b'1'
+const FORMAT_VERSION: U8 = 1u8
+
+const PAYLOAD_SNAPSHOT: U8 = 1u8
+const PAYLOAD_EVENT: U8 = 2u8
+const PAYLOAD_EVENT_LOG: U8 = 3u8
+
+const EV_ACCEPTED: U8 = 1u8
+const EV_TRADE: U8 = 2u8
+const EV_CANCELLED: U8 = 3u8
+const EV_MODIFIED: U8 = 4u8
+const EV_REJECTED: U8 = 5u8
+
+/// Maximum number of resting orders decoded from a single snapshot frame (OOM guard).
+pub const MAX_DECODE_ORDERS: I64 = 1048576
+
+/// Maximum number of events decoded from a single event-log frame (OOM guard).
+pub const MAX_DECODE_EVENTS: I64 = 1048576
+
+// --- Little-endian primitives ---
+
+fun PushU32LE(out: List[U8], v: U32) {
+	out.Push((v & 255u32) as U8)
+	out.Push(((v >> 8u32) & 255u32) as U8)
+	out.Push(((v >> 16u32) & 255u32) as U8)
+	out.Push(((v >> 24u32) & 255u32) as U8)
+}
+
+fun PushU64LE(out: List[U8], v: U64) {
+	var i: U64 = 0u64
+	for i < 8u64 {
+		out.Push(((v >> (i * 8u64)) & 255u64) as U8)
+		i += 1u64
+	}
+}
+
+fun PushI64LE(out: List[U8], v: I64) {
+	PushU64LE(out, v as U64)
+}
+
+fun PushI128LE(out: List[U8], v: I128) {
+	PushU64LE(out, v.Low())
+	PushI64LE(out, v.High())
+}
+
+fun Crc32Ieee(buf: List[U8], endLen: I64) -> U32 {
+	var crc: U32 = 4294967295u32
+	var i: I64 = 0
+	for i < endLen {
+		crc = crc ^ (buf[i] as U32)
+		var bit: I64 = 0
+		for bit < 8 {
+			if (crc & 1u32) != 0u32 {
+				crc = (crc >> 1u32) ^ 3988292384u32
+			} else {
+				crc = crc >> 1u32
+			}
+			bit += 1
+		}
+		i += 1
+	}
+	crc ^ 4294967295u32
+}
+
+struct Cursor {
+	buf: List[U8]
+	pos: I64
+	limit: I64
+}
+
+def Cursor {
+	fun ReadU8(var self) -> U8 ! BookError {
+		if self.pos >= self.limit {
+			return .Err(BookError.New(.UnexpectedEof, "orderbook codec: unexpected EOF reading U8"))
+		}
+		let b = self.buf[self.pos]
+		self.pos += 1
+		.Ok(b)
+	}
+
+	fun ReadU32LE(var self) -> U32 ! BookError {
+		if self.limit - self.pos < 4 {
+			return .Err(BookError.New(.UnexpectedEof, "orderbook codec: unexpected EOF reading U32"))
+		}
+		let b0 = self.buf[self.pos] as U32
+		let b1 = self.buf[self.pos + 1] as U32
+		let b2 = self.buf[self.pos + 2] as U32
+		let b3 = self.buf[self.pos + 3] as U32
+		self.pos += 4
+		.Ok(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+	}
+
+	fun ReadU64LE(var self) -> U64 ! BookError {
+		if self.limit - self.pos < 8 {
+			return .Err(BookError.New(.UnexpectedEof, "orderbook codec: unexpected EOF reading U64"))
+		}
+		var v: U64 = 0u64
+		var i: I64 = 0
+		for i < 8 {
+			v = v | ((self.buf[self.pos + i] as U64) << ((i * 8) as U64))
+			i += 1
+		}
+		self.pos += 8
+		.Ok(v)
+	}
+
+	fun ReadI64LE(var self) -> I64 ! BookError {
+		let u = try self.ReadU64LE()
+		.Ok(u as I64)
+	}
+
+	fun ReadI128LE(var self) -> I128 ! BookError {
+		let lo = try self.ReadU64LE()
+		let hi = try self.ReadI64LE()
+		.Ok(I128.FromParts(lo, hi))
+	}
+
+	fun ReadBool(var self) -> Bool ! BookError {
+		let b = try self.ReadU8()
+		if b == 0u8 {
+			.Ok(false)
+		} else if b == 1u8 {
+			.Ok(true)
+		} else {
+			.Err(BookError.New(.InvalidFormat, "orderbook codec: invalid boolean byte"))
+		}
+	}
+}
+
+// --- Enum tag codecs ---
+
+fun EncodeSide(s: Side) -> U8 {
+	match s {
+		.Buy => 1u8
+		.Sell => 2u8
+	}
+}
+
+fun DecodeSide(b: U8) -> Side ! BookError {
+	if b == 1u8 {
+		.Ok(.Buy)
+	} else if b == 2u8 {
+		.Ok(.Sell)
+	} else {
+		.Err(BookError.New(.InvalidFormat, "orderbook codec: invalid Side tag"))
+	}
+}
+
+fun EncodeOrderType(t: OrderType) -> U8 {
+	match t {
+		.Limit => 1u8
+		.Market => 2u8
+	}
+}
+
+fun DecodeOrderType(b: U8) -> OrderType ! BookError {
+	if b == 1u8 {
+		.Ok(.Limit)
+	} else if b == 2u8 {
+		.Ok(.Market)
+	} else {
+		.Err(BookError.New(.InvalidFormat, "orderbook codec: invalid OrderType tag"))
+	}
+}
+
+fun EncodeTif(t: TimeInForce) -> U8 {
+	match t {
+		.GTC => 1u8
+		.IOC => 2u8
+		.FOK => 3u8
+		.PostOnly => 4u8
+	}
+}
+
+fun DecodeTif(b: U8) -> TimeInForce ! BookError {
+	if b == 1u8 {
+		.Ok(.GTC)
+	} else if b == 2u8 {
+		.Ok(.IOC)
+	} else if b == 3u8 {
+		.Ok(.FOK)
+	} else if b == 4u8 {
+		.Ok(.PostOnly)
+	} else {
+		.Err(BookError.New(.InvalidFormat, "orderbook codec: invalid TimeInForce tag"))
+	}
+}
+
+fun EncodeStp(s: StpMode) -> U8 {
+	match s {
+		.None => 0u8
+		.CancelNewest => 1u8
+		.CancelOldest => 2u8
+		.CancelBoth => 3u8
+	}
+}
+
+fun DecodeStp(b: U8) -> StpMode ! BookError {
+	if b == 0u8 {
+		.Ok(.None)
+	} else if b == 1u8 {
+		.Ok(.CancelNewest)
+	} else if b == 2u8 {
+		.Ok(.CancelOldest)
+	} else if b == 3u8 {
+		.Ok(.CancelBoth)
+	} else {
+		.Err(BookError.New(.InvalidFormat, "orderbook codec: invalid StpMode tag"))
+	}
+}
+
+fun EncodeStatus(s: OrderStatus) -> U8 {
+	match s {
+		.New => 1u8
+		.PartiallyFilled => 2u8
+		.Filled => 3u8
+		.Cancelled => 4u8
+		.Rejected => 5u8
+	}
+}
+
+fun DecodeStatus(b: U8) -> OrderStatus ! BookError {
+	if b == 1u8 {
+		.Ok(.New)
+	} else if b == 2u8 {
+		.Ok(.PartiallyFilled)
+	} else if b == 3u8 {
+		.Ok(.Filled)
+	} else if b == 4u8 {
+		.Ok(.Cancelled)
+	} else if b == 5u8 {
+		.Ok(.Rejected)
+	} else {
+		.Err(BookError.New(.InvalidFormat, "orderbook codec: invalid OrderStatus tag"))
+	}
+}
+
+fun EncodeCancelReason(r: CancelReason) -> U8 {
+	match r {
+		.UserRequested => 1u8
+		.IocRemainder => 2u8
+		.MarketUnfilled => 3u8
+		.StpCancelNewest => 4u8
+		.StpCancelOldest => 5u8
+		.StpCancelBoth => 6u8
+	}
+}
+
+fun DecodeCancelReason(b: U8) -> CancelReason ! BookError {
+	if b == 1u8 {
+		.Ok(.UserRequested)
+	} else if b == 2u8 {
+		.Ok(.IocRemainder)
+	} else if b == 3u8 {
+		.Ok(.MarketUnfilled)
+	} else if b == 4u8 {
+		.Ok(.StpCancelNewest)
+	} else if b == 5u8 {
+		.Ok(.StpCancelOldest)
+	} else if b == 6u8 {
+		.Ok(.StpCancelBoth)
+	} else {
+		.Err(BookError.New(.InvalidFormat, "orderbook codec: invalid CancelReason tag"))
+	}
+}
+
+fun EncodeRejectReason(r: RejectReason) -> U8 {
+	match r {
+		.PostOnlyWouldCross => 1u8
+		.FokInsufficientLiquidity => 2u8
+		.SelfTradePrevented => 3u8
+		.MarketNoLiquidity => 4u8
+	}
+}
+
+fun DecodeRejectReason(b: U8) -> RejectReason ! BookError {
+	if b == 1u8 {
+		.Ok(.PostOnlyWouldCross)
+	} else if b == 2u8 {
+		.Ok(.FokInsufficientLiquidity)
+	} else if b == 3u8 {
+		.Ok(.SelfTradePrevented)
+	} else if b == 4u8 {
+		.Ok(.MarketNoLiquidity)
+	} else {
+		.Err(BookError.New(.InvalidFormat, "orderbook codec: invalid RejectReason tag"))
+	}
+}
+
+// --- Frame envelope helpers ---
+
+fun WriteHeader(out: List[U8], payloadTag: U8) {
+	out.Push(MAGIC_0)
+	out.Push(MAGIC_1)
+	out.Push(MAGIC_2)
+	out.Push(MAGIC_3)
+	out.Push(FORMAT_VERSION)
+	out.Push(payloadTag)
+}
+
+fun FinalizeFrame(out: List[U8]) {
+	let crc = Crc32Ieee(out, out.Len())
+	PushU32LE(out, crc)
+}
+
+fun OpenFrame(buf: List[U8], expectedTag: U8) -> Cursor ! BookError {
+	// Minimum frame size: 6-byte header + 4-byte CRC32 trailer.
+	if buf.Len() < 10 {
+		return .Err(BookError.New(.UnexpectedEof, "orderbook codec: truncated frame header/trailer"))
+	}
+	if buf[0] != MAGIC_0 || buf[1] != MAGIC_1 || buf[2] != MAGIC_2 || buf[3] != MAGIC_3 {
+		return .Err(BookError.New(.InvalidFormat, "orderbook codec: bad magic bytes"))
+	}
+	if buf[4] != FORMAT_VERSION {
+		return .Err(BookError.New(.InvalidFormat, "orderbook codec: unsupported format version"))
+	}
+	if buf[5] != expectedTag {
+		return .Err(BookError.New(.InvalidFormat, "orderbook codec: unexpected payload tag"))
+	}
+	let payloadEnd = buf.Len() - 4
+	var trailerCur = Cursor{ buf: buf; pos: payloadEnd; limit: buf.Len() }
+	let expectedCrc = try trailerCur.ReadU32LE()
+	let actualCrc = Crc32Ieee(buf, payloadEnd)
+	if actualCrc != expectedCrc {
+		return .Err(BookError.New(.CorruptChecksum, "orderbook codec: CRC32 checksum mismatch"))
+	}
+	.Ok(Cursor{ buf: buf; pos: 6; limit: payloadEnd })
+}
+
+fun FinishFrame(cur: Cursor) -> Unit ! BookError {
+	if cur.pos != cur.limit {
+		return .Err(BookError.New(.TrailingBytes, "orderbook codec: trailing bytes in frame payload"))
+	}
+	.Ok(.())
+}
+
+// --- Order & Event inner encoders/decoders ---
+
+fun WriteOrder(out: List[U8], o: Order) {
+	PushU64LE(out, o.id)
+	PushU64LE(out, o.accountId)
+	out.Push(EncodeSide(o.side))
+	PushI64LE(out, o.priceTicks)
+	PushI64LE(out, o.qty)
+	PushI64LE(out, o.filledQty)
+	PushU64LE(out, o.seq)
+	PushI64LE(out, o.timestampNs)
+	out.Push(EncodeStp(o.stp))
+	out.Push(EncodeStatus(o.status))
+}
+
+fun ReadOrder(var cur: Cursor) -> Order ! BookError {
+	let id = try cur.ReadU64LE()
+	let accountId = try cur.ReadU64LE()
+	let side = try DecodeSide(try cur.ReadU8())
+	let priceTicks = try cur.ReadI64LE()
+	let qty = try cur.ReadI64LE()
+	let filledQty = try cur.ReadI64LE()
+	let seq = try cur.ReadU64LE()
+	let timestampNs = try cur.ReadI64LE()
+	let stp = try DecodeStp(try cur.ReadU8())
+	let status = try DecodeStatus(try cur.ReadU8())
+	.Ok(Order{
+		id: id
+		accountId: accountId
+		side: side
+		priceTicks: priceTicks
+		qty: qty
+		filledQty: filledQty
+		seq: seq
+		timestampNs: timestampNs
+		stp: stp
+		status: status
+	})
+}
+
+fun WriteEventBody(out: List[U8], ev: BookEvent) {
+	match ev {
+		.Accepted{ seq; orderSeq; orderId; accountId; side; orderType; tif; stp; priceTicks; qty; timestampNs } => {
+			out.Push(EV_ACCEPTED)
+			PushU64LE(out, seq)
+			PushU64LE(out, orderSeq)
+			PushU64LE(out, orderId)
+			PushU64LE(out, accountId)
+			out.Push(EncodeSide(side))
+			out.Push(EncodeOrderType(orderType))
+			out.Push(EncodeTif(tif))
+			out.Push(EncodeStp(stp))
+			PushI64LE(out, priceTicks)
+			PushI64LE(out, qty)
+			PushI64LE(out, timestampNs)
+		}
+		.Trade{ seq; makerOrderId; takerOrderId; makerAccountId; takerAccountId; takerSide; priceTicks; qty; timestampNs } => {
+			out.Push(EV_TRADE)
+			PushU64LE(out, seq)
+			PushU64LE(out, makerOrderId)
+			PushU64LE(out, takerOrderId)
+			PushU64LE(out, makerAccountId)
+			PushU64LE(out, takerAccountId)
+			out.Push(EncodeSide(takerSide))
+			PushI64LE(out, priceTicks)
+			PushI64LE(out, qty)
+			PushI64LE(out, timestampNs)
+		}
+		.Cancelled{ seq; orderId; accountId; side; priceTicks; remainingQty; reason; timestampNs } => {
+			out.Push(EV_CANCELLED)
+			PushU64LE(out, seq)
+			PushU64LE(out, orderId)
+			PushU64LE(out, accountId)
+			out.Push(EncodeSide(side))
+			PushI64LE(out, priceTicks)
+			PushI64LE(out, remainingQty)
+			out.Push(EncodeCancelReason(reason))
+			PushI64LE(out, timestampNs)
+		}
+		.Modified{ seq; orderId; oldPriceTicks; newPriceTicks; oldQty; newQty; priorityPreserved; newOrderSeq; timestampNs } => {
+			out.Push(EV_MODIFIED)
+			PushU64LE(out, seq)
+			PushU64LE(out, orderId)
+			PushI64LE(out, oldPriceTicks)
+			PushI64LE(out, newPriceTicks)
+			PushI64LE(out, oldQty)
+			PushI64LE(out, newQty)
+			out.Push(if priorityPreserved { 1u8 } else { 0u8 })
+			PushU64LE(out, newOrderSeq)
+			PushI64LE(out, timestampNs)
+		}
+		.Rejected{ seq; orderId; reason; timestampNs } => {
+			out.Push(EV_REJECTED)
+			PushU64LE(out, seq)
+			PushU64LE(out, orderId)
+			out.Push(EncodeRejectReason(reason))
+			PushI64LE(out, timestampNs)
+		}
+	}
+}
+
+fun ReadEventBody(var cur: Cursor) -> BookEvent ! BookError {
+	let tag = try cur.ReadU8()
+	if tag == EV_ACCEPTED {
+		let seq = try cur.ReadU64LE()
+		let orderSeq = try cur.ReadU64LE()
+		let orderId = try cur.ReadU64LE()
+		let accountId = try cur.ReadU64LE()
+		let side = try DecodeSide(try cur.ReadU8())
+		let orderType = try DecodeOrderType(try cur.ReadU8())
+		let tif = try DecodeTif(try cur.ReadU8())
+		let stp = try DecodeStp(try cur.ReadU8())
+		let priceTicks = try cur.ReadI64LE()
+		let qty = try cur.ReadI64LE()
+		let timestampNs = try cur.ReadI64LE()
+		.Ok(BookEvent.Accepted{
+			seq: seq
+			orderSeq: orderSeq
+			orderId: orderId
+			accountId: accountId
+			side: side
+			orderType: orderType
+			tif: tif
+			stp: stp
+			priceTicks: priceTicks
+			qty: qty
+			timestampNs: timestampNs
+		})
+	} else if tag == EV_TRADE {
+		let seq = try cur.ReadU64LE()
+		let makerOrderId = try cur.ReadU64LE()
+		let takerOrderId = try cur.ReadU64LE()
+		let makerAccountId = try cur.ReadU64LE()
+		let takerAccountId = try cur.ReadU64LE()
+		let takerSide = try DecodeSide(try cur.ReadU8())
+		let priceTicks = try cur.ReadI64LE()
+		let qty = try cur.ReadI64LE()
+		let timestampNs = try cur.ReadI64LE()
+		.Ok(BookEvent.Trade{
+			seq: seq
+			makerOrderId: makerOrderId
+			takerOrderId: takerOrderId
+			makerAccountId: makerAccountId
+			takerAccountId: takerAccountId
+			takerSide: takerSide
+			priceTicks: priceTicks
+			qty: qty
+			timestampNs: timestampNs
+		})
+	} else if tag == EV_CANCELLED {
+		let seq = try cur.ReadU64LE()
+		let orderId = try cur.ReadU64LE()
+		let accountId = try cur.ReadU64LE()
+		let side = try DecodeSide(try cur.ReadU8())
+		let priceTicks = try cur.ReadI64LE()
+		let remainingQty = try cur.ReadI64LE()
+		let reason = try DecodeCancelReason(try cur.ReadU8())
+		let timestampNs = try cur.ReadI64LE()
+		.Ok(BookEvent.Cancelled{
+			seq: seq
+			orderId: orderId
+			accountId: accountId
+			side: side
+			priceTicks: priceTicks
+			remainingQty: remainingQty
+			reason: reason
+			timestampNs: timestampNs
+		})
+	} else if tag == EV_MODIFIED {
+		let seq = try cur.ReadU64LE()
+		let orderId = try cur.ReadU64LE()
+		let oldPriceTicks = try cur.ReadI64LE()
+		let newPriceTicks = try cur.ReadI64LE()
+		let oldQty = try cur.ReadI64LE()
+		let newQty = try cur.ReadI64LE()
+		let priorityPreserved = try cur.ReadBool()
+		let newOrderSeq = try cur.ReadU64LE()
+		let timestampNs = try cur.ReadI64LE()
+		.Ok(BookEvent.Modified{
+			seq: seq
+			orderId: orderId
+			oldPriceTicks: oldPriceTicks
+			newPriceTicks: newPriceTicks
+			oldQty: oldQty
+			newQty: newQty
+			priorityPreserved: priorityPreserved
+			newOrderSeq: newOrderSeq
+			timestampNs: timestampNs
+		})
+	} else if tag == EV_REJECTED {
+		let seq = try cur.ReadU64LE()
+		let orderId = try cur.ReadU64LE()
+		let reason = try DecodeRejectReason(try cur.ReadU8())
+		let timestampNs = try cur.ReadI64LE()
+		.Ok(BookEvent.Rejected{
+			seq: seq
+			orderId: orderId
+			reason: reason
+			timestampNs: timestampNs
+		})
+	} else {
+		.Err(BookError.New(.InvalidFormat, "orderbook codec: unknown BookEvent tag"))
+	}
+}
+
+// --- Public binary codec API ---
+
+/// Encodes a `BookSnapshot` into a deterministic, CRC32-protected binary frame.
+pub fun EncodeSnapshot(snap: BookSnapshot) -> List[U8] {
+	let out = List[U8].WithCapacity(64 + (snap.bids.Len() + snap.asks.Len()) * 64)
+	WriteHeader(out, PAYLOAD_SNAPSHOT)
+	PushU64LE(out, snap.nextSeq)
+	PushU64LE(out, snap.nextOrderSeq)
+	PushI128LE(out, snap.totalVolume)
+	PushU64LE(out, snap.totalTradeCount)
+	PushU64LE(out, snap.bids.Len() as U64)
+	var i: I64 = 0
+	for i < snap.bids.Len() {
+		WriteOrder(out, snap.bids[i])
+		i += 1
+	}
+	PushU64LE(out, snap.asks.Len() as U64)
+	i = 0
+	for i < snap.asks.Len() {
+		WriteOrder(out, snap.asks[i])
+		i += 1
+	}
+	FinalizeFrame(out)
+	out
+}
+
+/// Decodes a `BookSnapshot` from a CRC32-protected binary frame.
+pub fun DecodeSnapshot(buf: List[U8]) -> BookSnapshot ! BookError {
+	var cur = try OpenFrame(buf, PAYLOAD_SNAPSHOT)
+	let nextSeq = try cur.ReadU64LE()
+	let nextOrderSeq = try cur.ReadU64LE()
+	let totalVolume = try cur.ReadI128LE()
+	let totalTradeCount = try cur.ReadU64LE()
+
+	let bidCountU64 = try cur.ReadU64LE()
+	if bidCountU64 > MAX_DECODE_ORDERS as U64 {
+		return .Err(BookError.New(.LimitExceeded, "orderbook codec: snapshot bid count exceeds limit"))
+	}
+	let bidCount = bidCountU64 as I64
+	let bids = List[Order].WithCapacity(bidCount)
+	var i: I64 = 0
+	for i < bidCount {
+		bids.Push(try ReadOrder(var cur))
+		i += 1
+	}
+
+	let askCountU64 = try cur.ReadU64LE()
+	if askCountU64 > MAX_DECODE_ORDERS as U64 {
+		return .Err(BookError.New(.LimitExceeded, "orderbook codec: snapshot ask count exceeds limit"))
+	}
+	let askCount = askCountU64 as I64
+	if bidCount + askCount > MAX_DECODE_ORDERS {
+		return .Err(BookError.New(.LimitExceeded, "orderbook codec: total snapshot orders exceed limit"))
+	}
+	let asks = List[Order].WithCapacity(askCount)
+	i = 0
+	for i < askCount {
+		asks.Push(try ReadOrder(var cur))
+		i += 1
+	}
+
+	try FinishFrame(cur)
+	.Ok(BookSnapshot{
+		nextSeq: nextSeq
+		nextOrderSeq: nextOrderSeq
+		totalVolume: totalVolume
+		totalTradeCount: totalTradeCount
+		bids: bids
+		asks: asks
+	})
+}
+
+/// Encodes a single `BookEvent` into a deterministic, CRC32-protected binary frame.
+pub fun EncodeEvent(ev: BookEvent) -> List[U8] {
+	let out = List[U8].WithCapacity(96)
+	WriteHeader(out, PAYLOAD_EVENT)
+	WriteEventBody(out, ev)
+	FinalizeFrame(out)
+	out
+}
+
+/// Decodes a single `BookEvent` from a CRC32-protected binary frame.
+pub fun DecodeEvent(buf: List[U8]) -> BookEvent ! BookError {
+	var cur = try OpenFrame(buf, PAYLOAD_EVENT)
+	let ev = try ReadEventBody(var cur)
+	try FinishFrame(cur)
+	.Ok(ev)
+}
+
+/// Encodes a `List[BookEvent]` event log into a deterministic, CRC32-protected binary frame.
+pub fun EncodeEventLog(events: List[BookEvent]) -> List[U8] {
+	let out = List[U8].WithCapacity(32 + events.Len() * 72)
+	WriteHeader(out, PAYLOAD_EVENT_LOG)
+	PushU64LE(out, events.Len() as U64)
+	var i: I64 = 0
+	for i < events.Len() {
+		WriteEventBody(out, events[i])
+		i += 1
+	}
+	FinalizeFrame(out)
+	out
+}
+
+/// Decodes a `List[BookEvent]` event log from a CRC32-protected binary frame.
+pub fun DecodeEventLog(buf: List[U8]) -> List[BookEvent] ! BookError {
+	var cur = try OpenFrame(buf, PAYLOAD_EVENT_LOG)
+	let countU64 = try cur.ReadU64LE()
+	if countU64 > MAX_DECODE_EVENTS as U64 {
+		return .Err(BookError.New(.LimitExceeded, "orderbook codec: event log count exceeds limit"))
+	}
+	let count = countU64 as I64
+	let events = List[BookEvent].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		events.Push(try ReadEventBody(var cur))
+		i += 1
+	}
+	try FinishFrame(cur)
+	.Ok(events)
+}

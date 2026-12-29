@@ -1,0 +1,50 @@
+//! `orderbook` root facade re-exporting all public domain types, checked integer math,
+//! L3 Price-Time Priority matching engine (`OrderBook`), and deterministic binary codec
+//! via explicit same-package `pub import` declarations (`Lin 0.22.0-rc.1`).
+//!
+//! Submodules (strict acyclic DAG):
+//! - `orderbook.types`: errors, checked integer math, order/event/snapshot/market-data types
+//! - `orderbook.engine`: O(1) lookup L3 matching engine (`OrderBook`), market impact & replay
+//! - `orderbook.codec`: CRC32-protected binary encode/decode for `BookSnapshot` & `BookEvent`
+
+pub import orderbook.types {
+	BookError
+	BookErrorKind
+	BookEvent
+	BookSnapshot
+	CancelReason
+	CancelResult
+	CheckedAddI128
+	CheckedAddI64
+	CheckedMulI64
+	CheckedSubI64
+	L2Level
+	L2Snapshot
+	MarketImpact
+	ModifyResult
+	MulI64ToI128
+	Order
+	OrderRequest
+	OrderStatus
+	OrderType
+	RejectReason
+	SafeMidTicks
+	Side
+	StpMode
+	SubmitResult
+	TimeInForce
+	Trade
+}
+
+pub import orderbook.engine { OrderBook }
+
+pub import orderbook.codec {
+	DecodeEvent
+	DecodeEventLog
+	DecodeSnapshot
+	EncodeEvent
+	EncodeEventLog
+	EncodeSnapshot
+	MAX_DECODE_EVENTS
+	MAX_DECODE_ORDERS
+}

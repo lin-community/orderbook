@@ -1,0 +1,832 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MustOk[T](t: ^testing.Test, res: T ! BookError) -> T {
+	match res {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("unexpected BookError: " + e.ToString())
+			panic e.ToString()
+		}
+	}
+}
+
+fun ExpectErrKind[T](t: ^testing.Test, res: T ! BookError, expected: BookErrorKind) {
+	match res {
+		.Ok(_) => t.Fail("expected BookError." + expected.ToString() + ", got Ok")
+		.Err(e) => t.Assert(e.kind.Eq(expected), "expected " + expected.ToString() + ", got " + e.ToString())
+	}
+}
+
+fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun LcgNext(state: U64) -> U64 {
+	state * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+@Test
+fun TestCheckedArithmeticAndValidation(t: ^testing.Test) {
+	t.Equal(MustOk(t, CheckedAddI64(10, 20)), 30)
+	ExpectErrKind(t, CheckedAddI64(I64.MAX, 1), .Overflow)
+	ExpectErrKind(t, CheckedAddI64(I64.MIN, -1), .Overflow)
+
+	t.Equal(MustOk(t, CheckedSubI64(20, 30)), -10)
+	ExpectErrKind(t, CheckedSubI64(I64.MIN, 1), .Overflow)
+	ExpectErrKind(t, CheckedSubI64(I64.MAX, -1), .Overflow)
+
+	t.Equal(MustOk(t, CheckedMulI64(1000000, 1000000)), 1000000000000)
+	ExpectErrKind(t, CheckedMulI64(I64.MAX, 2), .Overflow)
+	ExpectErrKind(t, CheckedMulI64(I64.MIN, -1), .Overflow)
+
+	ExpectErrKind(t, CheckedAddI128(I128.MAX, 1i128), .Overflow)
+	t.Equal(SafeMidTicks(I64.MAX - 2, I64.MAX), I64.MAX - 1)
+
+	var book = OrderBook.New()
+	ExpectErrKind(t, book.Submit(OrderRequest.Limit(0u64, 1u64, .Buy, 100, 10, .GTC, .None, 1)), .InvalidOrderId)
+	ExpectErrKind(t, book.Submit(OrderRequest.Limit(1u64, 1u64, .Buy, 0, 10, .GTC, .None, 1)), .InvalidPrice)
+	ExpectErrKind(t, book.Submit(OrderRequest.Limit(1u64, 1u64, .Buy, -5, 10, .GTC, .None, 1)), .InvalidPrice)
+	ExpectErrKind(t, book.Submit(OrderRequest.Limit(1u64, 1u64, .Buy, 100, 0, .GTC, .None, 1)), .InvalidQty)
+	ExpectErrKind(t, book.Submit(OrderRequest.Limit(1u64, 1u64, .Buy, 100, -1, .GTC, .None, 1)), .InvalidQty)
+	ExpectErrKind(t, book.Submit(OrderRequest.New(1u64, 1u64, .Buy, .Market, .IOC, .None, 100, 10, 1)), .InvalidPrice)
+	ExpectErrKind(t, book.Submit(OrderRequest.Market(1u64, 1u64, .Buy, 10, .GTC, .None, 1)), .InvalidTimeInForce)
+	ExpectErrKind(t, book.Submit(OrderRequest.Market(1u64, 1u64, .Buy, 10, .PostOnly, .None, 1)), .InvalidTimeInForce)
+
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(1u64, 1u64, .Buy, 100, I64.MAX - 5, .GTC, .None, 1)))
+	ExpectErrKind(t, book.Submit(OrderRequest.Limit(1u64, 2u64, .Buy, 100, 10, .GTC, .None, 2)), .DuplicateOrderId)
+	// Overflow on level totalQty must fail cleanly without mutating the level.
+	ExpectErrKind(t, book.Submit(OrderRequest.Limit(2u64, 2u64, .Buy, 100, 10, .GTC, .None, 3)), .Overflow)
+	t.Equal(book.OrderCount(), 1)
+	ExpectErrKind(t, book.Cancel(999u64, 4), .OrderNotFound)
+	ExpectErrKind(t, book.Modify(999u64, 100, 10, 4), .OrderNotFound)
+	ExpectErrKind(t, book.EstimateMarketImpact(.Buy, 0), .InvalidQty)
+	_ = MustOk(t, book.VerifyInvariants())
+}
+
+@Test
+fun TestPriceTimePriorityAndPartialFills(t: ^testing.Test) {
+	var book = OrderBook.New()
+
+	// Resting asks: 102 (two FIFO orders), 101 (two FIFO orders), 105 (one order)
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(10u64, 1u64, .Sell, 102, 50, .GTC, .None, 100)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(11u64, 2u64, .Sell, 101, 30, .GTC, .None, 101)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(12u64, 3u64, .Sell, 101, 40, .GTC, .None, 102)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(13u64, 4u64, .Sell, 102, 20, .GTC, .None, 103)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(14u64, 5u64, .Sell, 105, 100, .GTC, .None, 104)))
+
+	t.Equal(t.AssertSome(book.BestAsk()), 101)
+	t.AssertNone(book.BestBid())
+
+	// Aggressive Buy Limit @ 102 for qty 100:
+	// Fills 11 (30 @ 101), 12 (40 @ 101), and 30 of 10 (@ 102, leaving 20 on 10).
+	let res = MustOk(t, book.Submit(OrderRequest.Limit(20u64, 9u64, .Buy, 102, 100, .GTC, .None, 200)))
+	t.Assert(res.status.Eq(.Filled))
+	t.Equal(res.filledQty, 100)
+	t.Equal(res.remainingQty, 0)
+	t.Equal(res.trades.Len(), 3)
+
+	t.Equal(res.trades[0].makerOrderId, 11u64)
+	t.Equal(res.trades[0].priceTicks, 101)
+	t.Equal(res.trades[0].qty, 30)
+
+	t.Equal(res.trades[1].makerOrderId, 12u64)
+	t.Equal(res.trades[1].priceTicks, 101)
+	t.Equal(res.trades[1].qty, 40)
+
+	t.Equal(res.trades[2].makerOrderId, 10u64)
+	t.Equal(res.trades[2].priceTicks, 102)
+	t.Equal(res.trades[2].qty, 30)
+
+	// Verify maker 10 is still at head of ask@102 with remaining=20, filled=30.
+	let l3 = book.L3OrdersAt(.Sell, 102)
+	t.Equal(l3.Len(), 2)
+	t.Equal(l3[0].id, 10u64)
+	t.Equal(l3[0].filledQty, 30)
+	t.Equal(l3[0].RemainingQty(), 20)
+	t.Assert(l3[0].status.Eq(.PartiallyFilled))
+	t.Equal(l3[1].id, 13u64)
+
+	// Aggressive Buy Limit @ 103 for qty 60:
+	// Fills remaining 20 of 10 @ 102, full 20 of 13 @ 102, and rests remaining 20 as BestBid @ 103!
+	let res2 = MustOk(t, book.Submit(OrderRequest.Limit(21u64, 9u64, .Buy, 103, 60, .GTC, .None, 201)))
+	t.Assert(res2.status.Eq(.PartiallyFilled))
+	t.Equal(res2.filledQty, 40)
+	t.Equal(res2.remainingQty, 20)
+	t.Equal(t.AssertSome(book.BestBid()), 103)
+	t.Equal(t.AssertSome(book.BestAsk()), 105)
+	t.Equal(t.AssertSome(book.Spread()), 2)
+	t.Equal(t.AssertSome(book.MidPrice()), 104)
+	t.Equal(t.AssertSome(book.MidPriceHalfTicks()), 208i128)
+	_ = MustOk(t, book.VerifyInvariants())
+}
+
+@Test
+fun TestTimeInForceIocFokAndPostOnly(t: ^testing.Test) {
+	var book = OrderBook.New()
+
+	// Empty-book market order rejects with MarketNoLiquidity.
+	let emptyMkt = MustOk(t, book.Submit(OrderRequest.Market(1u64, 1u64, .Buy, 10, .IOC, .None, 1)))
+	t.Assert(emptyMkt.status.Eq(.Rejected))
+	t.Assert(t.AssertSome(emptyMkt.rejectReason).Eq(.MarketNoLiquidity))
+
+	// PostOnly resting on empty book succeeds.
+	let po1 = MustOk(t, book.Submit(OrderRequest.Limit(2u64, 1u64, .Sell, 100, 30, .PostOnly, .None, 2)))
+	t.Assert(po1.status.Eq(.New))
+	let po2 = MustOk(t, book.Submit(OrderRequest.Limit(3u64, 2u64, .Sell, 101, 20, .PostOnly, .None, 3)))
+	t.Assert(po2.status.Eq(.New))
+
+	// PostOnly crossing BestAsk rejects with ZERO mutation.
+	let poCross = MustOk(t, book.Submit(OrderRequest.Limit(4u64, 3u64, .Buy, 100, 10, .PostOnly, .None, 4)))
+	t.Assert(poCross.status.Eq(.Rejected))
+	t.Assert(t.AssertSome(poCross.rejectReason).Eq(.PostOnlyWouldCross))
+	t.Equal(book.OrderCount(), 2)
+	t.Equal(book.TotalTradeCount(), 0u64)
+
+	// FOK 1 lot short (request 51 when only 50 available <= 101):
+	// MUST reject atomically with ZERO mutation to resting orders 2 and 3!
+	let fokFail = MustOk(t, book.Submit(OrderRequest.Limit(5u64, 3u64, .Buy, 101, 51, .FOK, .None, 5)))
+	t.Assert(fokFail.status.Eq(.Rejected))
+	t.Assert(t.AssertSome(fokFail.rejectReason).Eq(.FokInsufficientLiquidity))
+	t.Equal(fokFail.filledQty, 0)
+	t.Equal(fokFail.trades.Len(), 0)
+	t.Equal(t.AssertSome(book.GetOrder(2u64)).RemainingQty(), 30)
+	t.Equal(t.AssertSome(book.GetOrder(3u64)).RemainingQty(), 20)
+	t.Equal(book.TotalVolume(), 0i128)
+
+	// FOK exact match (50 <= 101): fills 100% across both levels!
+	let fokOk = MustOk(t, book.Submit(OrderRequest.Limit(6u64, 3u64, .Buy, 101, 50, .FOK, .None, 6)))
+	t.Assert(fokOk.status.Eq(.Filled))
+	t.Equal(fokOk.filledQty, 50)
+	t.Equal(fokOk.trades.Len(), 2)
+	t.Equal(book.OrderCount(), 0)
+
+	// Re-seed bids and test Limit IOC + Market IOC.
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(7u64, 1u64, .Buy, 99, 25, .GTC, .None, 7)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(8u64, 2u64, .Buy, 98, 25, .GTC, .None, 8)))
+
+	// Limit IOC Sell @ 99 qty 40: fills 25 @ 99, cancels remaining 15 (does NOT rest!).
+	let iocRes = MustOk(t, book.Submit(OrderRequest.Limit(9u64, 3u64, .Sell, 99, 40, .IOC, .None, 9)))
+	t.Assert(iocRes.status.Eq(.Cancelled))
+	t.Equal(iocRes.filledQty, 25)
+	t.Equal(iocRes.remainingQty, 0)
+	t.AssertNone(book.BestAsk())
+	t.Equal(t.AssertSome(book.BestBid()), 98)
+
+	// Market IOC Sell qty 40 against 25 @ 98: fills 25, cancels remaining 15.
+	let mktRes = MustOk(t, book.Submit(OrderRequest.Market(10u64, 3u64, .Sell, 40, .IOC, .None, 10)))
+	t.Assert(mktRes.status.Eq(.Cancelled))
+	t.Equal(mktRes.filledQty, 25)
+	t.Equal(book.OrderCount(), 0)
+	_ = MustOk(t, book.VerifyInvariants())
+}
+
+@Test
+fun TestAllSelfTradePreventionModes(t: ^testing.Test) {
+	// 1. StpMode.None permits self-trade.
+	var b0 = OrderBook.New()
+	_ = MustOk(t, b0.Submit(OrderRequest.Limit(1u64, 77u64, .Sell, 100, 10, .GTC, .None, 1)))
+	let r0 = MustOk(t, b0.Submit(OrderRequest.Limit(2u64, 77u64, .Buy, 100, 10, .GTC, .None, 2)))
+	t.Assert(r0.status.Eq(.Filled))
+	t.Equal(r0.trades.Len(), 1)
+	t.Equal(b0.OrderCount(), 0)
+
+	// 2. StpMode.CancelNewest: fills third-party order first, then cancels incoming upon self-order.
+	var b1 = OrderBook.New()
+	_ = MustOk(t, b1.Submit(OrderRequest.Limit(10u64, 1u64, .Sell, 100, 10, .GTC, .None, 1)))
+	_ = MustOk(t, b1.Submit(OrderRequest.Limit(11u64, 77u64, .Sell, 100, 20, .GTC, .None, 2)))
+	_ = MustOk(t, b1.Submit(OrderRequest.Limit(12u64, 2u64, .Sell, 100, 30, .GTC, .None, 3)))
+	let r1 = MustOk(t, b1.Submit(OrderRequest.Limit(13u64, 77u64, .Buy, 100, 50, .GTC, .CancelNewest, 4)))
+	t.Assert(r1.status.Eq(.Cancelled))
+	t.Equal(r1.filledQty, 10)
+	t.Equal(r1.remainingQty, 0)
+	t.Equal(r1.trades.Len(), 1)
+	// Resting self-order 11 and order 12 remain untouched!
+	t.Assert(b1.GetOrder(11u64).IsSome())
+	t.Assert(b1.GetOrder(12u64).IsSome())
+	t.AssertNone(b1.GetOrder(13u64))
+	_ = MustOk(t, b1.VerifyInvariants())
+
+	// 3. StpMode.CancelOldest: cancels resting self-order and continues matching subsequent orders.
+	var b2 = OrderBook.New()
+	_ = MustOk(t, b2.Submit(OrderRequest.Limit(20u64, 77u64, .Sell, 100, 20, .GTC, .None, 1)))
+	_ = MustOk(t, b2.Submit(OrderRequest.Limit(21u64, 2u64, .Sell, 100, 15, .GTC, .None, 2)))
+	let r2 = MustOk(t, b2.Submit(OrderRequest.Limit(22u64, 77u64, .Buy, 100, 25, .GTC, .CancelOldest, 3)))
+	t.Assert(r2.status.Eq(.PartiallyFilled))
+	t.Equal(r2.filledQty, 15)
+	t.Equal(r2.remainingQty, 10)
+	t.AssertNone(b2.GetOrder(20u64))
+	t.AssertNone(b2.GetOrder(21u64))
+	t.Equal(t.AssertSome(b2.GetOrder(22u64)).RemainingQty(), 10)
+	_ = MustOk(t, b2.VerifyInvariants())
+
+	// 4. StpMode.CancelBoth: cancels BOTH resting self-order and remaining incoming taker.
+	var b3 = OrderBook.New()
+	_ = MustOk(t, b3.Submit(OrderRequest.Limit(30u64, 77u64, .Sell, 100, 20, .GTC, .None, 1)))
+	_ = MustOk(t, b3.Submit(OrderRequest.Limit(31u64, 2u64, .Sell, 100, 15, .GTC, .None, 2)))
+	let r3 = MustOk(t, b3.Submit(OrderRequest.Limit(32u64, 77u64, .Buy, 100, 25, .GTC, .CancelBoth, 3)))
+	t.Assert(r3.status.Eq(.Cancelled))
+	t.Equal(r3.filledQty, 0)
+	t.AssertNone(b3.GetOrder(30u64))
+	t.AssertNone(b3.GetOrder(32u64))
+	// Order 31 behind 30 is untouched!
+	t.Equal(t.AssertSome(b3.GetOrder(31u64)).RemainingQty(), 15)
+	_ = MustOk(t, b3.VerifyInvariants())
+
+	// 5. FOK + STP atomicity: FOK with CancelNewest/CancelBoth rejects WITHOUT mutating resting self-order;
+	// FOK with CancelOldest succeeds iff non-self liquidity suffices, else rejects WITHOUT mutating self-order!
+	var b4 = OrderBook.New()
+	_ = MustOk(t, b4.Submit(OrderRequest.Limit(40u64, 77u64, .Sell, 100, 20, .GTC, .None, 1)))
+	_ = MustOk(t, b4.Submit(OrderRequest.Limit(41u64, 2u64, .Sell, 100, 15, .GTC, .None, 2)))
+
+	let fokStp1 = MustOk(t, b4.Submit(OrderRequest.Limit(42u64, 77u64, .Buy, 100, 15, .FOK, .CancelBoth, 3)))
+	t.Assert(fokStp1.status.Eq(.Rejected))
+	t.Assert(t.AssertSome(fokStp1.rejectReason).Eq(.SelfTradePrevented))
+	t.Assert(b4.GetOrder(40u64).IsSome())
+
+	// CancelOldest FOK asking for 20 (only 15 non-self available): must reject & leave 40 intact!
+	let fokStp2 = MustOk(t, b4.Submit(OrderRequest.Limit(43u64, 77u64, .Buy, 100, 20, .FOK, .CancelOldest, 4)))
+	t.Assert(fokStp2.status.Eq(.Rejected))
+	t.Assert(t.AssertSome(fokStp2.rejectReason).Eq(.SelfTradePrevented))
+	t.Assert(b4.GetOrder(40u64).IsSome())
+
+	// CancelOldest FOK asking for 15 (15 non-self available behind 40): cancels 40 and fills 15 from 41!
+	let fokStp3 = MustOk(t, b4.Submit(OrderRequest.Limit(44u64, 77u64, .Buy, 100, 15, .FOK, .CancelOldest, 5)))
+	t.Assert(fokStp3.status.Eq(.Filled))
+	t.Equal(fokStp3.filledQty, 15)
+	t.AssertNone(b4.GetOrder(40u64))
+	t.AssertNone(b4.GetOrder(41u64))
+	_ = MustOk(t, b4.VerifyInvariants())
+}
+
+@Test
+fun TestCancelAndModifyPrioritySemantics(t: ^testing.Test) {
+	var book = OrderBook.New()
+
+	// Three FIFO bids at price 100: A(1), B(2), C(3).
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(1u64, 10u64, .Buy, 100, 50, .GTC, .None, 1)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(2u64, 20u64, .Buy, 100, 50, .GTC, .None, 2)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(3u64, 30u64, .Buy, 100, 50, .GTC, .None, 3)))
+	let origSeqA = t.AssertSome(book.GetOrder(1u64)).seq
+
+	// 1. Pure quantity decrease on A (50 -> 30): MUST preserve FIFO priority & seq!
+	let m1 = MustOk(t, book.Modify(1u64, 100, 30, 4))
+	t.Assert(m1.priorityPreserved)
+	t.Equal(m1.remainingQty, 30)
+	let q1 = book.L3OrdersAt(.Buy, 100)
+	t.Equal(q1.Len(), 3)
+	t.Equal(q1[0].id, 1u64)
+	t.Equal(q1[0].seq, origSeqA)
+	t.Equal(q1[1].id, 2u64)
+	t.Equal(q1[2].id, 3u64)
+
+	// 2. Quantity increase on A (30 -> 60): MUST lose FIFO priority and move to back behind C!
+	let m2 = MustOk(t, book.Modify(1u64, 100, 60, 5))
+	t.Assert(!m2.priorityPreserved)
+	let q2 = book.L3OrdersAt(.Buy, 100)
+	t.Equal(q2[0].id, 2u64)
+	t.Equal(q2[1].id, 3u64)
+	t.Equal(q2[2].id, 1u64)
+	t.Assert(q2[2].seq > origSeqA)
+
+	// 3. Cancel middle order C(3) in O(1): queue becomes [B(2), A(1)].
+	let cr = MustOk(t, book.Cancel(3u64, 6))
+	t.Equal(cr.cancelledQty, 50)
+	let q3 = book.L3OrdersAt(.Buy, 100)
+	t.Equal(q3.Len(), 2)
+	t.Equal(q3[0].id, 2u64)
+	t.Equal(q3[1].id, 1u64)
+
+	// 4. Partially fill B(2) by 20, then test Modify on partially filled order.
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(4u64, 40u64, .Sell, 100, 20, .IOC, .None, 7)))
+	// newQty <= filledQty (20) must be rejected with InvalidModify.
+	ExpectErrKind(t, book.Modify(2u64, 100, 20, 8), .InvalidModify)
+	// Pure decrease 50 -> 35 (remaining 15) keeps B(2) at head!
+	let m3 = MustOk(t, book.Modify(2u64, 100, 35, 9))
+	t.Assert(m3.priorityPreserved)
+	t.Equal(m3.filledQty, 20)
+	t.Equal(m3.remainingQty, 15)
+	t.Equal(book.L3OrdersAt(.Buy, 100)[0].id, 2u64)
+
+	// 5. Modify price change that crosses opposing side matches immediately!
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(5u64, 50u64, .Sell, 105, 40, .GTC, .None, 10)))
+	let mCross = MustOk(t, book.Modify(1u64, 106, 60, 11))
+	t.Assert(!mCross.priorityPreserved)
+	t.Assert(mCross.status.Eq(.PartiallyFilled))
+	t.Equal(mCross.filledQty, 40)
+	t.Equal(mCross.remainingQty, 20)
+	t.Equal(mCross.trades.Len(), 1)
+	t.Equal(mCross.trades[0].priceTicks, 105)
+	t.Equal(t.AssertSome(book.BestBid()), 106)
+	t.AssertNone(book.BestAsk())
+	_ = MustOk(t, book.VerifyInvariants())
+}
+
+@Test
+fun TestMarketDataL2DepthAndVwapImpact(t: ^testing.Test) {
+	var book = OrderBook.New()
+
+	// Asks: 1000 x 10, 1010 x 20, 1050 x 30
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(1u64, 1u64, .Sell, 1000, 10, .GTC, .None, 1)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(2u64, 1u64, .Sell, 1010, 15, .GTC, .None, 2)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(3u64, 2u64, .Sell, 1010, 5, .GTC, .None, 3)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(4u64, 2u64, .Sell, 1050, 30, .GTC, .None, 4)))
+
+	// Bids: 990 x 25, 980 x 50
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(5u64, 3u64, .Buy, 990, 25, .GTC, .None, 5)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(6u64, 3u64, .Buy, 980, 50, .GTC, .None, 6)))
+
+	let l2 = book.L2Depth(2)
+	t.Equal(l2.bids.Len(), 2)
+	t.Equal(l2.bids[0].priceTicks, 990)
+	t.Equal(l2.bids[0].totalQty, 25)
+	t.Equal(l2.bids[1].priceTicks, 980)
+	t.Equal(l2.asks.Len(), 2)
+	t.Equal(l2.asks[0].priceTicks, 1000)
+	t.Equal(l2.asks[0].totalQty, 10)
+	t.Equal(l2.asks[1].priceTicks, 1010)
+	t.Equal(l2.asks[1].totalQty, 20)
+	t.Equal(l2.asks[1].orderCount, 2)
+
+	// Sweep Buy qty = 40:
+	// 10 @ 1000 = 10000
+	// 20 @ 1010 = 20200
+	// 10 @ 1050 = 10500
+	// Total notional = 40700; VWAP = 40700 / 40 = 1017 rem 20 (exact 1017.5 ticks)
+	// Slippage vs best ask (1000): (40700 - 40000) * 10000 / 40000 = 175 bps
+	let impBuy = MustOk(t, book.EstimateMarketImpact(.Buy, 40))
+	t.Assert(impBuy.fullyFillable)
+	t.Equal(impBuy.fillableQty, 40)
+	t.Equal(impBuy.unfilledQty, 0)
+	t.Equal(impBuy.totalNotional, 40700i128)
+	t.Equal(impBuy.vwapTicks, 1017)
+	t.Equal(impBuy.vwapRemainder, 20)
+	t.Equal(impBuy.bestPriceTicks, 1000)
+	t.Equal(impBuy.worstPriceTicks, 1050)
+	t.Equal(impBuy.slippageTicks, 17)
+	t.Equal(impBuy.slippageBps, 175)
+	t.Equal(impBuy.levelsConsumed, 3)
+
+	let vwapBuy = MustOk(t, book.Vwap(.Buy, 40))
+	t.Equal(t.AssertSome(vwapBuy), 1017)
+
+	// Partial sweep Sell qty = 100 (only 75 available on bids: 25 @ 990 + 50 @ 980 = 73750):
+	let impSell = MustOk(t, book.EstimateMarketImpact(.Sell, 100))
+	t.Assert(!impSell.fullyFillable)
+	t.Equal(impSell.fillableQty, 75)
+	t.Equal(impSell.unfilledQty, 25)
+	t.Equal(impSell.totalNotional, 73750i128)
+	t.Equal(impSell.vwapTicks, 983)
+	t.Equal(impSell.vwapRemainder, 25)
+	t.Equal(impSell.bestPriceTicks, 990)
+	t.Equal(impSell.worstPriceTicks, 980)
+	t.Equal(impSell.levelsConsumed, 2)
+}
+
+@Test
+fun TestBinaryCodecRoundTripAndCorruptionGuards(t: ^testing.Test) {
+	var book = OrderBook.New()
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(1u64, 10u64, .Buy, 500, 100, .GTC, .CancelNewest, 1000)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(2u64, 20u64, .Sell, 505, 80, .PostOnly, .CancelOldest, 1001)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(3u64, 30u64, .Buy, 505, 30, .IOC, .None, 1002)))
+	_ = MustOk(t, book.Modify(1u64, 500, 75, 1003))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(4u64, 40u64, .Buy, 505, 10, .PostOnly, .None, 1004)))
+	_ = MustOk(t, book.Cancel(1u64, 1005))
+
+	let snap = book.CreateSnapshot()
+	let snapBytes = EncodeSnapshot(snap)
+	let decSnap = MustOk(t, DecodeSnapshot(snapBytes))
+	let restored = MustOk(t, OrderBook.FromSnapshot(decSnap))
+	t.Assert(BytesEqual(snapBytes, EncodeSnapshot(restored.CreateSnapshot())))
+
+	let log = book.EventLog()
+	t.Assert(log.Len() >= 6)
+	let logBytes = EncodeEventLog(log)
+	let decLog = MustOk(t, DecodeEventLog(logBytes))
+	t.Equal(decLog.Len(), log.Len())
+
+	var i: I64 = 0
+	for i < log.Len() {
+		t.Assert(decLog[i].Eq(log[i]))
+		let evBytes = EncodeEvent(log[i])
+		let decEv = MustOk(t, DecodeEvent(evBytes))
+		t.Assert(decEv.Eq(log[i]))
+		i += 1
+	}
+
+	// Exhaustive strict prefix truncation check on both Snapshot & EventLog frames.
+	var cut: I64 = 0
+	for cut < snapBytes.Len() {
+		let prefix = List[U8].WithCapacity(cut)
+		var k: I64 = 0
+		for k < cut {
+			prefix.Push(snapBytes[k])
+			k += 1
+		}
+		match DecodeSnapshot(prefix) {
+			.Ok(_) => t.Fail("truncated snapshot unexpectedly decoded at len " + cut.ToString())
+			.Err(_) => {}
+		}
+		cut += 1
+	}
+
+	cut = 0
+	for cut < logBytes.Len() {
+		let prefix = List[U8].WithCapacity(cut)
+		var k: I64 = 0
+		for k < cut {
+			prefix.Push(logBytes[k])
+			k += 1
+		}
+		match DecodeEventLog(prefix) {
+			.Ok(_) => t.Fail("truncated event log unexpectedly decoded at len " + cut.ToString())
+			.Err(_) => {}
+		}
+		cut += 1
+	}
+
+	// Single-bit flip corruption must fail with CorruptChecksum.
+	let badSnap = List[U8].WithCapacity(snapBytes.Len())
+	i = 0
+	for i < snapBytes.Len() {
+		badSnap.Push(snapBytes[i])
+		i += 1
+	}
+	badSnap.Set(10, badSnap[10] ^ 1u8)
+	ExpectErrKind(t, DecodeSnapshot(badSnap), .CorruptChecksum)
+
+	// Wrong payload tag must fail with InvalidFormat.
+	ExpectErrKind(t, DecodeEventLog(snapBytes), .InvalidFormat)
+	ExpectErrKind(t, DecodeSnapshot(logBytes), .InvalidFormat)
+}
+
+@Test
+fun TestDeterministicReplayAndZeroConservationDrift(t: ^testing.Test) {
+	var live = OrderBook.New()
+	var rng: U64 = 0x9E3779B97F4A7C15u64
+	var nextId: U64 = 1u64
+	let activeIds: List[U64] = []
+	var checkpointBytes: List[U8] = []
+	var checkpointTaken = false
+
+	let totalSteps: I64 = 500
+	var step: I64 = 0
+	for step < totalSteps {
+		rng = LcgNext(rng)
+		let action = (rng >> 32u64) % 100u64
+		let ts = 1700000000000 + step
+
+		if action < 62u64 || activeIds.IsEmpty() {
+			// Submit a randomized order across Limit/Market, GTC/IOC/FOK/PostOnly, and all 4 STP modes.
+			rng = LcgNext(rng)
+			let acct = 1u64 + (rng >> 32u64) % 5u64
+			rng = LcgNext(rng)
+			let side = if ((rng >> 32u64) & 1u64) == 0u64 {
+				Side.Buy
+			} else {
+				Side.Sell
+			}
+			rng = LcgNext(rng)
+			let stpPick = (rng >> 32u64) % 4u64
+			let stp = if stpPick == 0u64 {
+				StpMode.None
+			} else if stpPick == 1u64 {
+				StpMode.CancelNewest
+			} else if stpPick == 2u64 {
+				StpMode.CancelOldest
+			} else {
+				StpMode.CancelBoth
+			}
+			rng = LcgNext(rng)
+			let qty = 1 + ((rng >> 32u64) % 50u64) as I64
+			rng = LcgNext(rng)
+			let kindPick = (rng >> 32u64) % 10u64
+
+			let oid = nextId
+			nextId += 1u64
+
+			let req = if kindPick < 2u64 {
+				let tif = if kindPick == 0u64 {
+					TimeInForce.IOC
+				} else {
+					TimeInForce.FOK
+				}
+				OrderRequest.Market(oid, acct, side, qty, tif, stp, ts)
+			} else {
+				rng = LcgNext(rng)
+				let price = 995 + ((rng >> 32u64) % 12u64) as I64
+				let tif = if kindPick < 6u64 {
+					TimeInForce.GTC
+				} else if kindPick == 6u64 {
+					TimeInForce.IOC
+				} else if kindPick == 7u64 {
+					TimeInForce.FOK
+				} else {
+					TimeInForce.PostOnly
+				}
+				OrderRequest.Limit(oid, acct, side, price, qty, tif, stp, ts)
+			}
+
+			let res = MustOk(t, live.Submit(req))
+			if res.remainingQty > 0 && (res.status.Eq(.New) || res.status.Eq(.PartiallyFilled)) {
+				activeIds.Push(oid)
+			}
+		} else if action < 80u64 {
+			// Cancel a random active order.
+			rng = LcgNext(rng)
+			let idx = ((rng >> 32u64) % activeIds.Len() as U64) as I64
+			let oid = activeIds[idx]
+			if live.GetOrder(oid).IsSome() {
+				_ = MustOk(t, live.Cancel(oid, ts))
+			}
+		} else {
+			// Modify a random active order (decrease, increase, or reprice/cross).
+			rng = LcgNext(rng)
+			let idx = ((rng >> 32u64) % activeIds.Len() as U64) as I64
+			let oid = activeIds[idx]
+			match live.GetOrder(oid) {
+				.Some(cur) => {
+					rng = LcgNext(rng)
+					let mode = (rng >> 32u64) % 3u64
+					if mode == 0u64 && cur.RemainingQty() > 1 {
+						// Pure qty decrease (preserves priority)
+						let dec = 1 + ((rng >> 16u64) % (cur.RemainingQty() - 1) as U64) as I64
+						let mres = MustOk(t, live.Modify(oid, cur.priceTicks, cur.qty - dec, ts))
+						t.Assert(mres.priorityPreserved)
+					} else if mode == 1u64 {
+						// Qty increase at same price (loses priority)
+						let inc = 1 + ((rng >> 16u64) % 20u64) as I64
+						let mres = MustOk(t, live.Modify(oid, cur.priceTicks, cur.qty + inc, ts))
+						t.Assert(!mres.priorityPreserved)
+					} else {
+						// Price change (potentially crossing!)
+						let newPrice = 995 + ((rng >> 16u64) % 12u64) as I64
+						let newQty = cur.filledQty + 1 + ((rng >> 8u64) % 30u64) as I64
+						_ = MustOk(t, live.Modify(oid, newPrice, newQty, ts))
+					}
+				}
+				.None => {}
+			}
+		}
+
+		// Periodically verify invariants and capture a mid-stream binary snapshot at step 250.
+		if step % 25 == 0 {
+			_ = MustOk(t, live.VerifyInvariants())
+		}
+		if step == 250 {
+			checkpointBytes = EncodeSnapshot(live.CreateSnapshot())
+			checkpointTaken = true
+		}
+		step += 1
+	}
+
+	t.Assert(checkpointTaken)
+	_ = MustOk(t, live.VerifyInvariants())
+	t.Assert(live.TotalTradeCount() > 0u64)
+
+	// Encode full event log and final live snapshot.
+	let finalLiveBytes = EncodeSnapshot(live.CreateSnapshot())
+	let encodedLog = EncodeEventLog(live.EventLog())
+	let decodedLog = MustOk(t, DecodeEventLog(encodedLog))
+
+	// 1. Replay from genesis and verify byte-exact snapshot reconstruction!
+	var replayGenesis = OrderBook.NewWithoutLog()
+	let appliedAll = MustOk(t, replayGenesis.ReplayEvents(decodedLog))
+	t.Equal(appliedAll, decodedLog.Len())
+	let genesisReplayBytes = EncodeSnapshot(replayGenesis.CreateSnapshot())
+	t.Assert(BytesEqual(finalLiveBytes, genesisReplayBytes), "genesis replay snapshot must be byte-exact")
+
+	// 2. Replay suffix onto decoded mid-stream checkpoint snapshot and verify byte-exact match!
+	let decodedCheckpoint = MustOk(t, DecodeSnapshot(checkpointBytes))
+	var replayCheckpoint = MustOk(t, OrderBook.FromSnapshot(decodedCheckpoint))
+	replayCheckpoint.SetRecordEvents(false)
+	let appliedSuffix = MustOk(t, replayCheckpoint.ReplayEvents(decodedLog))
+	t.Assert(appliedSuffix > 0 && appliedSuffix < decodedLog.Len())
+	let checkpointReplayBytes = EncodeSnapshot(replayCheckpoint.CreateSnapshot())
+	t.Assert(BytesEqual(finalLiveBytes, checkpointReplayBytes), "checkpoint+suffix replay snapshot must be byte-exact")
+
+	// 3. Verify strict Buy-side and Sell-side ZERO conservation drift across the entire event log!
+	let orderSides = Map[U64, Side].New()
+	var buyAcceptedNet: I128 = 0i128
+	var sellAcceptedNet: I128 = 0i128
+	var buyCancelled: I128 = 0i128
+	var sellCancelled: I128 = 0i128
+	var tradedTotal: I128 = 0i128
+	var tradeCount: U64 = 0u64
+	var lastSeq: U64 = 0u64
+
+	var ei: I64 = 0
+	for ei < decodedLog.Len() {
+		let ev = decodedLog[ei]
+		t.Assert(ev.Seq() > lastSeq, "event sequence must be strictly monotonic")
+		lastSeq = ev.Seq()
+		match ev {
+			.Accepted{ seq: _; orderSeq: _; orderId; accountId: _; side; orderType: _; tif: _; stp: _; priceTicks: _; qty; timestampNs: _ } => {
+				orderSides.Set(orderId, side)
+				match side {
+					.Buy => buyAcceptedNet += qty as I128
+					.Sell => sellAcceptedNet += qty as I128
+				}
+			}
+			.Modified{ seq: _; orderId; oldPriceTicks: _; newPriceTicks: _; oldQty; newQty; priorityPreserved: _; newOrderSeq: _; timestampNs: _ } => {
+				let delta = (newQty - oldQty) as I128
+				match t.AssertSome(orderSides.Get(orderId)) {
+					.Buy => buyAcceptedNet += delta
+					.Sell => sellAcceptedNet += delta
+				}
+			}
+			.Cancelled{ seq: _; orderId: _; accountId: _; side; priceTicks: _; remainingQty; reason: _; timestampNs: _ } => {
+				match side {
+					.Buy => buyCancelled += remainingQty as I128
+					.Sell => sellCancelled += remainingQty as I128
+				}
+			}
+			.Trade{ seq: _; makerOrderId: _; takerOrderId: _; makerAccountId: _; takerAccountId: _; takerSide: _; priceTicks: _; qty; timestampNs: _ } => {
+				tradedTotal += qty as I128
+				tradeCount += 1u64
+			}
+			.Rejected{ seq: _; orderId: _; reason: _; timestampNs: _ } => {}
+		}
+		ei += 1
+	}
+
+	let finalSnap = live.CreateSnapshot()
+	var buyResting: I128 = 0i128
+	var bi: I64 = 0
+	for bi < finalSnap.bids.Len() {
+		buyResting += finalSnap.bids[bi].RemainingQty() as I128
+		bi += 1
+	}
+	var sellResting: I128 = 0i128
+	var ai: I64 = 0
+	for ai < finalSnap.asks.Len() {
+		sellResting += finalSnap.asks[ai].RemainingQty() as I128
+		ai += 1
+	}
+
+	t.Equal(live.TotalVolume(), tradedTotal)
+	t.Equal(live.TotalTradeCount(), tradeCount)
+	t.Equal(buyAcceptedNet, buyResting + buyCancelled + tradedTotal)
+	t.Equal(sellAcceptedNet, sellResting + sellCancelled + tradedTotal)
+}
+
+@Test
+fun TestSnapshotAndReplayRejectionGuards(t: ^testing.Test) {
+	// Crossed snapshot (bestBid >= bestAsk) must be rejected by FromSnapshot.
+	let crossedSnap = BookSnapshot{
+		nextSeq: 3u64
+		nextOrderSeq: 3u64
+		totalVolume: 0i128
+		totalTradeCount: 0u64
+		bids: [
+			Order{
+				id: 1u64
+				accountId: 1u64
+				side: .Buy
+				priceTicks: 105
+				qty: 10
+				filledQty: 0
+				seq: 1u64
+				timestampNs: 1
+				stp: .None
+				status: .New
+			},
+		]
+		asks: [
+			Order{
+				id: 2u64
+				accountId: 2u64
+				side: .Sell
+				priceTicks: 100
+				qty: 10
+				filledQty: 0
+				seq: 2u64
+				timestampNs: 2
+				stp: .None
+				status: .New
+			},
+		]
+	}
+	ExpectErrKind(t, OrderBook.FromSnapshot(crossedSnap), .InvariantViolation)
+
+	// Non-monotonic FIFO seq within same price level must be rejected.
+	let badSeqSnap = BookSnapshot{
+		nextSeq: 5u64
+		nextOrderSeq: 5u64
+		totalVolume: 0i128
+		totalTradeCount: 0u64
+		bids: [
+			Order{
+				id: 1u64
+				accountId: 1u64
+				side: .Buy
+				priceTicks: 100
+				qty: 10
+				filledQty: 0
+				seq: 3u64
+				timestampNs: 1
+				stp: .None
+				status: .New
+			},
+			Order{
+				id: 2u64
+				accountId: 2u64
+				side: .Buy
+				priceTicks: 100
+				qty: 10
+				filledQty: 0
+				seq: 2u64
+				timestampNs: 2
+				stp: .None
+				status: .New
+			},
+		]
+		asks: []
+	}
+	ExpectErrKind(t, OrderBook.FromSnapshot(badSeqSnap), .InvariantViolation)
+
+	// Out-of-order event sequence in ReplayEvents must fail with ReplayMismatch.
+	var replay = OrderBook.NewWithoutLog()
+	let badEvents: List[BookEvent] = [
+		BookEvent.Rejected{
+			seq: 2u64
+			orderId: 1u64
+			reason: .MarketNoLiquidity
+			timestampNs: 1
+		},
+		BookEvent.Rejected{
+			seq: 1u64
+			orderId: 2u64
+			reason: .MarketNoLiquidity
+			timestampNs: 2
+		},
+	]
+	ExpectErrKind(t, replay.ReplayEvents(badEvents), .ReplayMismatch)
+}
+
+@Test
+fun TestExtremeI64PricesAndArenaRecycling(t: ^testing.Test) {
+	var book = OrderBook.New()
+	let highBid = I64.MAX - 100
+	let highAsk = I64.MAX - 20
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(1u64, 1u64, .Buy, highBid, 1000000, .GTC, .None, 1)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(2u64, 2u64, .Sell, highAsk, 1000000, .GTC, .None, 2)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(3u64, 2u64, .Sell, I64.MAX, 1000000, .GTC, .None, 3)))
+
+	t.Equal(t.AssertSome(book.Spread()), 80)
+	t.Equal(t.AssertSome(book.MidPrice()), I64.MAX - 60)
+	t.Equal(t.AssertSome(book.MidPriceHalfTicks()), highBid as I128 + highAsk as I128)
+
+	// Market impact across near-I64.MAX prices must not overflow I128 or panic.
+	let imp = MustOk(t, book.EstimateMarketImpact(.Buy, 1500000))
+	t.Assert(imp.fullyFillable)
+	t.Equal(imp.levelsConsumed, 2)
+	t.Assert(imp.vwapTicks >= highAsk && imp.vwapTicks <= I64.MAX)
+
+	// Binary snapshot round-trip preserves extreme I64/I128 values.
+	let snapBytes = EncodeSnapshot(book.CreateSnapshot())
+	let dec = MustOk(t, DecodeSnapshot(snapBytes))
+	let restored = MustOk(t, OrderBook.FromSnapshot(dec))
+	t.Equal(t.AssertSome(restored.BestBid()), highBid)
+	t.Equal(t.AssertSome(restored.BestAsk()), highAsk)
+
+	// Arena slot recycling across 200 submit+cancel cycles.
+	var recycleBook = OrderBook.NewWithoutLog()
+	var i: I64 = 0
+	for i < 200 {
+		let oid = (i + 1) as U64
+		let price = 1000 + i % 10
+		_ = MustOk(t, recycleBook.Submit(OrderRequest.Limit(oid, 1u64, .Buy, price, 10, .GTC, .None, i)))
+		_ = MustOk(t, recycleBook.Cancel(oid, i + 1000))
+		i += 1
+	}
+	t.Equal(recycleBook.OrderCount(), 0)
+	t.Equal(recycleBook.BidLevelCount(), 0)
+	t.Equal(recycleBook.AskLevelCount(), 0)
+	t.Equal(recycleBook.EventLog().Len(), 0)
+	_ = MustOk(t, recycleBook.VerifyInvariants())
+
+	// Exercise domain enum helpers and ClearEventLog.
+	t.Assert(Side.Buy.Opposite().Eq(.Sell))
+	t.Assert(Side.Sell.Opposite().Eq(.Buy))
+	t.Equal(Side.Buy.ToString(), "Buy")
+	t.Equal(OrderType.Limit.ToString(), "Limit")
+	t.Equal(TimeInForce.PostOnly.ToString(), "PostOnly")
+	t.Equal(StpMode.CancelBoth.ToString(), "CancelBoth")
+	t.Equal(OrderStatus.PartiallyFilled.ToString(), "PartiallyFilled")
+	t.Equal(RejectReason.FokInsufficientLiquidity.ToString(), "FokInsufficientLiquidity")
+	t.Equal(CancelReason.StpCancelOldest.ToString(), "StpCancelOldest")
+	book.ClearEventLog()
+	t.Equal(book.EventLog().Len(), 0)
+}

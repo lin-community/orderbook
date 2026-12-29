@@ -1,0 +1,631 @@
+//! Core domain primitives, events, market data snapshots, and result types
+//! for the deterministic integer-tick L2/L3 matching engine.
+
+/// Order book side (`Buy` bids vs `Sell` asks).
+pub enum Side {
+	Buy
+	Sell
+}
+
+def Side: Eq, Hash, ToString {
+	pub fun Eq(self, other: Side) -> Bool {
+		match self {
+			.Buy => match other {
+				.Buy => true
+				_ => false
+			}
+			.Sell => match other {
+				.Sell => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun Hash(self) -> U64 {
+		match self {
+			.Buy => 1u64
+			.Sell => 2u64
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Buy => "Buy"
+			.Sell => "Sell"
+		}
+	}
+}
+
+def Side {
+	/// Returns the opposing side (`Buy` <-> `Sell`).
+	pub fun Opposite(self) -> Side {
+		match self {
+			.Buy => .Sell
+			.Sell => .Buy
+		}
+	}
+}
+
+/// Order execution type (`Limit` with explicit positive tick price vs `Market` sweep).
+pub enum OrderType {
+	Limit
+	Market
+}
+
+def OrderType: Eq, ToString {
+	pub fun Eq(self, other: OrderType) -> Bool {
+		match self {
+			.Limit => match other {
+				.Limit => true
+				_ => false
+			}
+			.Market => match other {
+				.Market => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Limit => "Limit"
+			.Market => "Market"
+		}
+	}
+}
+
+/// Time-in-force policy controlling order resting and fill semantics.
+pub enum TimeInForce {
+	/// Good-Til-Cancelled: fills what it can immediately, rests any remaining quantity.
+	GTC
+	/// Immediate-Or-Cancel: fills what it can immediately, cancels any remainder.
+	IOC
+	/// Fill-Or-Kill: fills 100% immediately or rejects atomically without mutating resting orders.
+	FOK
+	/// Maker-only limit order: rejects if it would immediately cross the spread.
+	PostOnly
+}
+
+def TimeInForce: Eq, ToString {
+	pub fun Eq(self, other: TimeInForce) -> Bool {
+		match self {
+			.GTC => match other {
+				.GTC => true
+				_ => false
+			}
+			.IOC => match other {
+				.IOC => true
+				_ => false
+			}
+			.FOK => match other {
+				.FOK => true
+				_ => false
+			}
+			.PostOnly => match other {
+				.PostOnly => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.GTC => "GTC"
+			.IOC => "IOC"
+			.FOK => "FOK"
+			.PostOnly => "PostOnly"
+		}
+	}
+}
+
+/// Self-Trade Prevention (STP) mode enforced when taker and maker share the same `accountId`.
+pub enum StpMode {
+	/// Self-trading is permitted.
+	None
+	/// Cancel the incoming (aggressing / newest) order on self-trade encounter.
+	CancelNewest
+	/// Cancel the resting (maker / oldest) order on self-trade encounter and continue matching.
+	CancelOldest
+	/// Cancel both the resting order and the remaining incoming order on self-trade encounter.
+	CancelBoth
+}
+
+def StpMode: Eq, ToString {
+	pub fun Eq(self, other: StpMode) -> Bool {
+		match self {
+			.None => match other {
+				.None => true
+				_ => false
+			}
+			.CancelNewest => match other {
+				.CancelNewest => true
+				_ => false
+			}
+			.CancelOldest => match other {
+				.CancelOldest => true
+				_ => false
+			}
+			.CancelBoth => match other {
+				.CancelBoth => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.None => "None"
+			.CancelNewest => "CancelNewest"
+			.CancelOldest => "CancelOldest"
+			.CancelBoth => "CancelBoth"
+		}
+	}
+}
+
+/// Lifecycle state of an order.
+pub enum OrderStatus {
+	New
+	PartiallyFilled
+	Filled
+	Cancelled
+	Rejected
+}
+
+def OrderStatus: Eq, ToString {
+	pub fun Eq(self, other: OrderStatus) -> Bool {
+		match self {
+			.New => match other {
+				.New => true
+				_ => false
+			}
+			.PartiallyFilled => match other {
+				.PartiallyFilled => true
+				_ => false
+			}
+			.Filled => match other {
+				.Filled => true
+				_ => false
+			}
+			.Cancelled => match other {
+				.Cancelled => true
+				_ => false
+			}
+			.Rejected => match other {
+				.Rejected => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.New => "New"
+			.PartiallyFilled => "PartiallyFilled"
+			.Filled => "Filled"
+			.Cancelled => "Cancelled"
+			.Rejected => "Rejected"
+		}
+	}
+}
+
+/// Reason why a syntactically valid order was rejected by matching rules.
+pub enum RejectReason {
+	PostOnlyWouldCross
+	FokInsufficientLiquidity
+	SelfTradePrevented
+	MarketNoLiquidity
+}
+
+def RejectReason: Eq, ToString {
+	pub fun Eq(self, other: RejectReason) -> Bool {
+		match self {
+			.PostOnlyWouldCross => match other {
+				.PostOnlyWouldCross => true
+				_ => false
+			}
+			.FokInsufficientLiquidity => match other {
+				.FokInsufficientLiquidity => true
+				_ => false
+			}
+			.SelfTradePrevented => match other {
+				.SelfTradePrevented => true
+				_ => false
+			}
+			.MarketNoLiquidity => match other {
+				.MarketNoLiquidity => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.PostOnlyWouldCross => "PostOnlyWouldCross"
+			.FokInsufficientLiquidity => "FokInsufficientLiquidity"
+			.SelfTradePrevented => "SelfTradePrevented"
+			.MarketNoLiquidity => "MarketNoLiquidity"
+		}
+	}
+}
+
+/// Reason why an order or its unfilled remainder was cancelled.
+pub enum CancelReason {
+	UserRequested
+	IocRemainder
+	MarketUnfilled
+	StpCancelNewest
+	StpCancelOldest
+	StpCancelBoth
+}
+
+def CancelReason: Eq, ToString {
+	pub fun Eq(self, other: CancelReason) -> Bool {
+		match self {
+			.UserRequested => match other {
+				.UserRequested => true
+				_ => false
+			}
+			.IocRemainder => match other {
+				.IocRemainder => true
+				_ => false
+			}
+			.MarketUnfilled => match other {
+				.MarketUnfilled => true
+				_ => false
+			}
+			.StpCancelNewest => match other {
+				.StpCancelNewest => true
+				_ => false
+			}
+			.StpCancelOldest => match other {
+				.StpCancelOldest => true
+				_ => false
+			}
+			.StpCancelBoth => match other {
+				.StpCancelBoth => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.UserRequested => "UserRequested"
+			.IocRemainder => "IocRemainder"
+			.MarketUnfilled => "MarketUnfilled"
+			.StpCancelNewest => "StpCancelNewest"
+			.StpCancelOldest => "StpCancelOldest"
+			.StpCancelBoth => "StpCancelBoth"
+		}
+	}
+}
+
+/// Resting L3 order record stored in the book.
+pub struct Order {
+	pub id: U64
+	pub accountId: U64
+	pub side: Side
+	pub priceTicks: I64
+	pub qty: I64
+	pub filledQty: I64
+	pub seq: U64
+	pub timestampNs: I64
+	pub stp: StpMode
+	pub status: OrderStatus
+}
+
+def Order: Eq {
+	pub fun Eq(self, other: Order) -> Bool {
+		self.id == other.id && self.accountId == other.accountId && self.side.Eq(other.side) &&
+			self.priceTicks == other.priceTicks && self.qty == other.qty &&
+			self.filledQty == other.filledQty && self.seq == other.seq &&
+			self.timestampNs == other.timestampNs && self.stp.Eq(other.stp) &&
+			self.status.Eq(other.status)
+	}
+}
+
+def Order {
+	/// Returns the open remaining quantity (`qty - filledQty`).
+	pub fun RemainingQty(self) -> I64 {
+		self.qty - self.filledQty
+	}
+}
+
+/// Submission request for a new order.
+pub struct OrderRequest {
+	pub id: U64
+	pub accountId: U64
+	pub side: Side
+	pub orderType: OrderType
+	pub tif: TimeInForce
+	pub stp: StpMode
+	pub priceTicks: I64
+	pub qty: I64
+	pub timestampNs: I64
+}
+
+def OrderRequest {
+	/// Constructs a fully specified `OrderRequest`.
+	pub fun New(
+		id: U64,
+		accountId: U64,
+		side: Side,
+		orderType: OrderType,
+		tif: TimeInForce,
+		stp: StpMode,
+		priceTicks: I64,
+		qty: I64,
+		timestampNs: I64,
+	) -> OrderRequest {
+		OrderRequest{
+			id: id
+			accountId: accountId
+			side: side
+			orderType: orderType
+			tif: tif
+			stp: stp
+			priceTicks: priceTicks
+			qty: qty
+			timestampNs: timestampNs
+		}
+	}
+
+	/// Convenience constructor for a `Limit` order.
+	pub fun Limit(
+		id: U64,
+		accountId: U64,
+		side: Side,
+		priceTicks: I64,
+		qty: I64,
+		tif: TimeInForce,
+		stp: StpMode,
+		timestampNs: I64,
+	) -> OrderRequest {
+		OrderRequest{
+			id: id
+			accountId: accountId
+			side: side
+			orderType: .Limit
+			tif: tif
+			stp: stp
+			priceTicks: priceTicks
+			qty: qty
+			timestampNs: timestampNs
+		}
+	}
+
+	/// Convenience constructor for a `Market` order (`priceTicks = 0`).
+	pub fun Market(
+		id: U64,
+		accountId: U64,
+		side: Side,
+		qty: I64,
+		tif: TimeInForce,
+		stp: StpMode,
+		timestampNs: I64,
+	) -> OrderRequest {
+		OrderRequest{
+			id: id
+			accountId: accountId
+			side: side
+			orderType: .Market
+			tif: tif
+			stp: stp
+			priceTicks: 0
+			qty: qty
+			timestampNs: timestampNs
+		}
+	}
+}
+
+/// Executed match between a resting maker order and an aggressing taker order.
+pub struct Trade {
+	pub seq: U64
+	pub makerOrderId: U64
+	pub takerOrderId: U64
+	pub makerAccountId: U64
+	pub takerAccountId: U64
+	pub takerSide: Side
+	pub priceTicks: I64
+	pub qty: I64
+	pub timestampNs: I64
+}
+
+def Trade: Eq {
+	pub fun Eq(self, other: Trade) -> Bool {
+		self.seq == other.seq && self.makerOrderId == other.makerOrderId &&
+			self.takerOrderId == other.takerOrderId &&
+			self.makerAccountId == other.makerAccountId &&
+			self.takerAccountId == other.takerAccountId && self.takerSide.Eq(other.takerSide) &&
+			self.priceTicks == other.priceTicks && self.qty == other.qty &&
+			self.timestampNs == other.timestampNs
+	}
+}
+
+/// Monotonically sequenced deterministic event emitted by every book mutation.
+pub enum BookEvent {
+	Accepted {
+		seq: U64
+		orderSeq: U64
+		orderId: U64
+		accountId: U64
+		side: Side
+		orderType: OrderType
+		tif: TimeInForce
+		stp: StpMode
+		priceTicks: I64
+		qty: I64
+		timestampNs: I64
+	}
+	Trade {
+		seq: U64
+		makerOrderId: U64
+		takerOrderId: U64
+		makerAccountId: U64
+		takerAccountId: U64
+		takerSide: Side
+		priceTicks: I64
+		qty: I64
+		timestampNs: I64
+	}
+	Cancelled {
+		seq: U64
+		orderId: U64
+		accountId: U64
+		side: Side
+		priceTicks: I64
+		remainingQty: I64
+		reason: CancelReason
+		timestampNs: I64
+	}
+	Modified {
+		seq: U64
+		orderId: U64
+		oldPriceTicks: I64
+		newPriceTicks: I64
+		oldQty: I64
+		newQty: I64
+		priorityPreserved: Bool
+		newOrderSeq: U64
+		timestampNs: I64
+	}
+	Rejected {
+		seq: U64
+		orderId: U64
+		reason: RejectReason
+		timestampNs: I64
+	}
+}
+
+def BookEvent: Eq {
+	pub fun Eq(self, other: BookEvent) -> Bool {
+		match self {
+			.Accepted{ seq; orderSeq; orderId; accountId; side; orderType; tif; stp; priceTicks; qty; timestampNs } => match other {
+				.Accepted{ seq: s2; orderSeq: os2; orderId: oid2; accountId: aid2; side: sd2; orderType: ot2; tif: tif2; stp: stp2; priceTicks: p2; qty: q2; timestampNs: ts2 } => seq == s2 && orderSeq == os2 && orderId == oid2 && accountId == aid2 &&
+					side.Eq(sd2) && orderType.Eq(ot2) && tif.Eq(tif2) && stp.Eq(stp2) &&
+					priceTicks == p2 && qty == q2 && timestampNs == ts2
+				_ => false
+			}
+			.Trade{ seq; makerOrderId; takerOrderId; makerAccountId; takerAccountId; takerSide; priceTicks; qty; timestampNs } => match other {
+				.Trade{ seq: s2; makerOrderId: m2; takerOrderId: t2; makerAccountId: ma2; takerAccountId: ta2; takerSide: tsSide2; priceTicks: p2; qty: q2; timestampNs: ts2 } => seq == s2 && makerOrderId == m2 && takerOrderId == t2 &&
+					makerAccountId == ma2 && takerAccountId == ta2 && takerSide.Eq(tsSide2) &&
+					priceTicks == p2 && qty == q2 && timestampNs == ts2
+				_ => false
+			}
+			.Cancelled{ seq; orderId; accountId; side; priceTicks; remainingQty; reason; timestampNs } => match other {
+				.Cancelled{ seq: s2; orderId: oid2; accountId: aid2; side: sd2; priceTicks: p2; remainingQty: rq2; reason: r2; timestampNs: ts2 } => seq == s2 && orderId == oid2 && accountId == aid2 && side.Eq(sd2) &&
+					priceTicks == p2 && remainingQty == rq2 && reason.Eq(r2) && timestampNs == ts2
+				_ => false
+			}
+			.Modified{ seq; orderId; oldPriceTicks; newPriceTicks; oldQty; newQty; priorityPreserved; newOrderSeq; timestampNs } => match other {
+				.Modified{ seq: s2; orderId: oid2; oldPriceTicks: op2; newPriceTicks: np2; oldQty: oq2; newQty: nq2; priorityPreserved: pp2; newOrderSeq: nos2; timestampNs: ts2 } => seq == s2 && orderId == oid2 && oldPriceTicks == op2 && newPriceTicks == np2 &&
+					oldQty == oq2 && newQty == nq2 && priorityPreserved == pp2 &&
+					newOrderSeq == nos2 && timestampNs == ts2
+				_ => false
+			}
+			.Rejected{ seq; orderId; reason; timestampNs } => match other {
+				.Rejected{ seq: s2; orderId: oid2; reason: r2; timestampNs: ts2 } => seq == s2 && orderId == oid2 && reason.Eq(r2) && timestampNs == ts2
+				_ => false
+			}
+		}
+	}
+}
+
+def BookEvent {
+	/// Returns the monotonic event sequence number for any `BookEvent` variant.
+	pub fun Seq(self) -> U64 {
+		match self {
+			.Accepted{ seq; orderSeq: _; orderId: _; accountId: _; side: _; orderType: _; tif: _; stp: _; priceTicks: _; qty: _; timestampNs: _ } => seq
+			.Trade{ seq; makerOrderId: _; takerOrderId: _; makerAccountId: _; takerAccountId: _; takerSide: _; priceTicks: _; qty: _; timestampNs: _ } => seq
+			.Cancelled{ seq; orderId: _; accountId: _; side: _; priceTicks: _; remainingQty: _; reason: _; timestampNs: _ } => seq
+			.Modified{ seq; orderId: _; oldPriceTicks: _; newPriceTicks: _; oldQty: _; newQty: _; priorityPreserved: _; newOrderSeq: _; timestampNs: _ } => seq
+			.Rejected{ seq; orderId: _; reason: _; timestampNs: _ } => seq
+		}
+	}
+}
+
+/// Result returned by `OrderBook.Submit`.
+pub struct SubmitResult {
+	pub orderId: U64
+	pub status: OrderStatus
+	pub filledQty: I64
+	pub remainingQty: I64
+	pub trades: List[Trade]
+	pub events: List[BookEvent]
+	pub rejectReason: ?RejectReason
+}
+
+/// Result returned by `OrderBook.Cancel`.
+pub struct CancelResult {
+	pub orderId: U64
+	pub cancelledQty: I64
+	pub event: BookEvent
+}
+
+/// Result returned by `OrderBook.Modify`.
+pub struct ModifyResult {
+	pub orderId: U64
+	pub status: OrderStatus
+	pub priorityPreserved: Bool
+	pub filledQty: I64
+	pub remainingQty: I64
+	pub trades: List[Trade]
+	pub events: List[BookEvent]
+}
+
+/// Aggregated L2 price level summary.
+pub struct L2Level {
+	pub priceTicks: I64
+	pub totalQty: I64
+	pub orderCount: I64
+}
+
+def L2Level: Eq {
+	pub fun Eq(self, other: L2Level) -> Bool {
+		self.priceTicks == other.priceTicks && self.totalQty == other.totalQty && self.orderCount == other.orderCount
+	}
+}
+
+/// Point-in-time aggregated L2 depth snapshot (bids descending, asks ascending).
+pub struct L2Snapshot {
+	pub seq: U64
+	pub bids: List[L2Level]
+	pub asks: List[L2Level]
+}
+
+/// Exact integer-tick market impact and VWAP estimation for sweeping `requestedQty`
+/// on `side` (`Buy` sweeps asks; `Sell` sweeps bids).
+pub struct MarketImpact {
+	pub side: Side
+	pub requestedQty: I64
+	pub fillableQty: I64
+	pub unfilledQty: I64
+	/// Exact sum of `priceTicks * qty` across all swept levels.
+	pub totalNotional: I128
+	/// Integer floor VWAP in ticks (`totalNotional / fillableQty`), or `0` if `fillableQty == 0`.
+	pub vwapTicks: I64
+	/// Exact rational remainder (`totalNotional % fillableQty`), so exact VWAP is
+	/// `vwapTicks + vwapRemainder / fillableQty`.
+	pub vwapRemainder: I64
+	pub bestPriceTicks: I64
+	pub worstPriceTicks: I64
+	/// Non-negative tick distance between `vwapTicks` and `bestPriceTicks`.
+	pub slippageTicks: I64
+	/// Basis-point price impact (`floor(|exactVwap - bestPrice| * 10000 / bestPrice)`).
+	pub slippageBps: I64
+	pub levelsConsumed: I64
+	pub fullyFillable: Bool
+}
+
+/// Complete deterministic L3 book state snapshot suitable for binary serialization
+/// and exact checkpoint + event-log replay.
+pub struct BookSnapshot {
+	pub nextSeq: U64
+	pub nextOrderSeq: U64
+	pub totalVolume: I128
+	pub totalTradeCount: U64
+	/// All resting bid orders in strict price-descending, FIFO-ascending order.
+	pub bids: List[Order]
+	/// All resting ask orders in strict price-ascending, FIFO-ascending order.
+	pub asks: List[Order]
+}

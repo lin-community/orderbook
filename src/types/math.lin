@@ -1,0 +1,60 @@
+//! Checked integer arithmetic for deterministic `I64` tick/lot matching
+//! and `I128` notional / VWAP accumulation (zero floating-point operations).
+
+/// Checked `I64` addition (`a + b`) rejecting signed 64-bit overflow or underflow.
+pub fun CheckedAddI64(a: I64, b: I64) -> I64 ! BookError {
+	if b > 0 && a > I64.MAX - b {
+		return .Err(BookError.New(.Overflow, "I64 addition overflow"))
+	}
+	if b < 0 && a < I64.MIN - b {
+		return .Err(BookError.New(.Overflow, "I64 addition underflow"))
+	}
+	.Ok(a + b)
+}
+
+/// Checked `I64` subtraction (`a - b`) rejecting signed 64-bit overflow or underflow.
+pub fun CheckedSubI64(a: I64, b: I64) -> I64 ! BookError {
+	if b < 0 && a > I64.MAX + b {
+		return .Err(BookError.New(.Overflow, "I64 subtraction overflow"))
+	}
+	if b > 0 && a < I64.MIN + b {
+		return .Err(BookError.New(.Overflow, "I64 subtraction underflow"))
+	}
+	.Ok(a - b)
+}
+
+/// Checked `I64` multiplication (`a * b`) rejecting signed 64-bit overflow or underflow.
+pub fun CheckedMulI64(a: I64, b: I64) -> I64 ! BookError {
+	if a == 0 || b == 0 {
+		return .Ok(0)
+	}
+	if (a == -1 && b == I64.MIN) || (b == -1 && a == I64.MIN) {
+		return .Err(BookError.New(.Overflow, "I64 multiplication overflow"))
+	}
+	let prod = a as I128 * b as I128
+	if prod > I64.MAX as I128 || prod < I64.MIN as I128 {
+		return .Err(BookError.New(.Overflow, "I64 multiplication overflow"))
+	}
+	.Ok(prod as I64)
+}
+
+/// Checked `I128` addition (`a + b`) rejecting signed 128-bit overflow or underflow.
+pub fun CheckedAddI128(a: I128, b: I128) -> I128 ! BookError {
+	if b > 0i128 && a > I128.MAX - b {
+		return .Err(BookError.New(.Overflow, "I128 addition overflow"))
+	}
+	if b < 0i128 && a < I128.MIN - b {
+		return .Err(BookError.New(.Overflow, "I128 addition underflow"))
+	}
+	.Ok(a + b)
+}
+
+/// Exact widening multiplication `a * b` into `I128` (never overflows for any `I64` inputs).
+pub fun MulI64ToI128(a: I64, b: I64) -> I128 {
+	a as I128 * b as I128
+}
+
+/// Overflow-safe integer midpoint `floor((bid + ask) / 2)` for `bid <= ask`.
+pub fun SafeMidTicks(bid: I64, ask: I64) -> I64 {
+	bid + (ask - bid) / 2
+}

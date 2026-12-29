@@ -1,0 +1,135 @@
+//! Typed error definitions for `orderbook`.
+
+/// Error categories returned by fallible `orderbook` operations, binary codecs,
+/// and deterministic replay / invariant checks.
+pub enum BookErrorKind {
+	InvalidOrderId
+	InvalidPrice
+	InvalidQty
+	InvalidTimeInForce
+	DuplicateOrderId
+	OrderNotFound
+	InvalidModify
+	Overflow
+	InvalidFormat
+	UnexpectedEof
+	TrailingBytes
+	LimitExceeded
+	CorruptChecksum
+	ReplayMismatch
+	InvariantViolation
+}
+
+def BookErrorKind: Eq, ToString {
+	/// Structural equality for `BookErrorKind`.
+	pub fun Eq(self, other: BookErrorKind) -> Bool {
+		match self {
+			.InvalidOrderId => match other {
+				.InvalidOrderId => true
+				_ => false
+			}
+			.InvalidPrice => match other {
+				.InvalidPrice => true
+				_ => false
+			}
+			.InvalidQty => match other {
+				.InvalidQty => true
+				_ => false
+			}
+			.InvalidTimeInForce => match other {
+				.InvalidTimeInForce => true
+				_ => false
+			}
+			.DuplicateOrderId => match other {
+				.DuplicateOrderId => true
+				_ => false
+			}
+			.OrderNotFound => match other {
+				.OrderNotFound => true
+				_ => false
+			}
+			.InvalidModify => match other {
+				.InvalidModify => true
+				_ => false
+			}
+			.Overflow => match other {
+				.Overflow => true
+				_ => false
+			}
+			.InvalidFormat => match other {
+				.InvalidFormat => true
+				_ => false
+			}
+			.UnexpectedEof => match other {
+				.UnexpectedEof => true
+				_ => false
+			}
+			.TrailingBytes => match other {
+				.TrailingBytes => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.CorruptChecksum => match other {
+				.CorruptChecksum => true
+				_ => false
+			}
+			.ReplayMismatch => match other {
+				.ReplayMismatch => true
+				_ => false
+			}
+			.InvariantViolation => match other {
+				.InvariantViolation => true
+				_ => false
+			}
+		}
+	}
+
+	/// Human-readable error category name.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidOrderId => "InvalidOrderId"
+			.InvalidPrice => "InvalidPrice"
+			.InvalidQty => "InvalidQty"
+			.InvalidTimeInForce => "InvalidTimeInForce"
+			.DuplicateOrderId => "DuplicateOrderId"
+			.OrderNotFound => "OrderNotFound"
+			.InvalidModify => "InvalidModify"
+			.Overflow => "Overflow"
+			.InvalidFormat => "InvalidFormat"
+			.UnexpectedEof => "UnexpectedEof"
+			.TrailingBytes => "TrailingBytes"
+			.LimitExceeded => "LimitExceeded"
+			.CorruptChecksum => "CorruptChecksum"
+			.ReplayMismatch => "ReplayMismatch"
+			.InvariantViolation => "InvariantViolation"
+		}
+	}
+}
+
+/// Structured error returned by fallible `orderbook` operations.
+pub struct BookError {
+	pub kind: BookErrorKind
+	pub message: String
+}
+
+def BookError: Eq, ToString {
+	/// Structural equality for `BookError`.
+	pub fun Eq(self, other: BookError) -> Bool {
+		self.kind.Eq(other.kind) && self.message == other.message
+	}
+
+	/// Formats this error as `"<Kind>: <message>"`.
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+def BookError {
+	/// Constructs a new `BookError`.
+	pub fun New(kind: BookErrorKind, message: String) -> BookError {
+		BookError{ kind: kind; message: message }
+	}
+}
