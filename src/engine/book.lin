@@ -3,9 +3,10 @@
 //! Architecture:
 //! - Intrusive doubly-linked list arena (`List[OrderNode]` + recycled `freeSlots`) per price level
 //!   for O(1) FIFO head/tail operations and O(1) middle-of-queue removal on cancel/modify.
+//! - Dense `List[PriceLevel]` arena per side indexed directly via `OrderNode.levelIdx` and parallel
+//!   `sortedLevelIds` so matching sweeps, cancels, same-price qty decreases, L2 depth snapshots, and
+//!   market-impact VWAP scans perform ZERO price-level hash lookups.
 //! - `Map[U64, I64]` order-ID index for O(1) lookup, cancel, and modify.
-//! - `Map[I64, PriceLevel]` per side + sorted price vector with the best price at the back for
-//!   O(1) `BestBid`/`BestAsk` peek and O(1) best-level exhaustion.
 //! - 100% deterministic `I64` ticks/lots and `I128` notional math (zero floating-point types).
 
 import orderbook.types {
@@ -38,6 +39,7 @@ import orderbook.types {
 struct OrderNode {
 	order: Order
 	active: Bool
+	levelIdx: I64
 	prev: I64
 	next: I64
 }
@@ -48,16 +50,22 @@ struct PriceLevel {
 	tail: I64
 	totalQty: I64
 	orderCount: I64
+	active: Bool
 }
 
 struct BookSide {
 	isBid: Bool
-	levels: Map[I64, PriceLevel]
+	levels: List[PriceLevel]
+	freeLevels: List[I64]
+	priceIndex: Map[I64, I64]
 	/// Bids stored strictly ascending (highest/best bid at back).
 	/// Asks stored strictly descending (lowest/best ask at back).
 	sortedPrices: List[I64]
+	/// Parallel array mapping `sortedPrices[i]` directly to its slot index in `levels`.
+	sortedLevelIds: List[I64]
 }
 
+@Inline
 fun PriceBefore(isBid: Bool, a: I64, b: I64) -> Bool {
 	if isBid { a < b } else { a > b }
 }
@@ -66,25 +74,55 @@ def BookSide {
 	fun New(isBid: Bool) -> BookSide {
 		BookSide{
 			isBid: isBid
-			levels: Map[I64, PriceLevel].New()
+			levels: List[PriceLevel].New()
+			freeLevels: List[I64].New()
+			priceIndex: Map[I64, I64].New()
 			sortedPrices: List[I64].New()
+			sortedLevelIds: List[I64].New()
 		}
 	}
 
+	@Inline
 	fun IsEmpty(self) -> Bool {
 		self.sortedPrices.IsEmpty()
 	}
 
+	@Inline
 	fun LevelCount(self) -> I64 {
 		self.sortedPrices.Len()
 	}
 
+	@Inline
 	fun BestPrice(self) -> ?I64 {
 		let n = self.sortedPrices.Len()
 		if n == 0 {
 			return .None
 		}
 		.Some(self.sortedPrices[n - 1])
+	}
+
+	fun AllocLevel(var self, lvl: PriceLevel) -> I64 {
+		match self.freeLevels.Pop() {
+			.Some(idx) => {
+				self.levels[idx] = lvl
+				idx
+			}
+			.None => {
+				let idx = self.levels.Len()
+				self.levels.Push(lvl)
+				idx
+			}
+		}
+	}
+
+	@Inline
+	fun FreeLevel(var self, lvlIdx: I64) {
+		self.levels[lvlIdx].active = false
+		self.levels[lvlIdx].head = -1
+		self.levels[lvlIdx].tail = -1
+		self.levels[lvlIdx].totalQty = 0
+		self.levels[lvlIdx].orderCount = 0
+		self.freeLevels.Push(lvlIdx)
 	}
 
 	fun FindPriceIndex(self, price: I64) -> I64 {
@@ -105,10 +143,11 @@ def BookSide {
 		-1
 	}
 
-	fun InsertPrice(var self, price: I64) {
+	fun InsertPriceLevel(var self, price: I64, levelIdx: I64) {
 		let n = self.sortedPrices.Len()
 		if n == 0 || PriceBefore(self.isBid, self.sortedPrices[n - 1], price) {
 			self.sortedPrices.Push(price)
+			self.sortedLevelIds.Push(levelIdx)
 			return
 		}
 		var lo: I64 = 0
@@ -122,15 +161,19 @@ def BookSide {
 			}
 		}
 		if lo < n && self.sortedPrices[lo] == price {
+			self.sortedLevelIds[lo] = levelIdx
 			return
 		}
 		self.sortedPrices.Push(0)
+		self.sortedLevelIds.Push(0)
 		var i = n
 		for i > lo {
-			self.sortedPrices.Set(i, self.sortedPrices[i - 1])
+			self.sortedPrices[i] = self.sortedPrices[i - 1]
+			self.sortedLevelIds[i] = self.sortedLevelIds[i - 1]
 			i -= 1
 		}
-		self.sortedPrices.Set(lo, price)
+		self.sortedPrices[lo] = price
+		self.sortedLevelIds[lo] = levelIdx
 	}
 
 	fun RemovePrice(var self, price: I64) {
@@ -140,6 +183,7 @@ def BookSide {
 		}
 		if self.sortedPrices[n - 1] == price {
 			_ = self.sortedPrices.Pop()
+			_ = self.sortedLevelIds.Pop()
 			return
 		}
 		let idx = self.FindPriceIndex(price)
@@ -148,10 +192,12 @@ def BookSide {
 		}
 		var i = idx
 		for i + 1 < n {
-			self.sortedPrices.Set(i, self.sortedPrices[i + 1])
+			self.sortedPrices[i] = self.sortedPrices[i + 1]
+			self.sortedLevelIds[i] = self.sortedLevelIds[i + 1]
 			i += 1
 		}
 		_ = self.sortedPrices.Pop()
+		_ = self.sortedLevelIds.Pop()
 	}
 }
 
@@ -315,9 +361,8 @@ def OrderBook {
 	pub fun GetOrder(self, orderId: U64) -> ?Order {
 		match self.orderIndex.Get(orderId) {
 			.Some(idx) => {
-				let node = self.nodes[idx]
-				if node.active {
-					.Some(node.order)
+				if self.nodes[idx].active {
+					.Some(self.nodes[idx].order)
 				} else {
 					.None
 				}
@@ -372,66 +417,82 @@ def OrderBook {
 	/// Returns the aggregated L2 depth snapshot up to `maxLevels` per side
 	/// (bids descending, asks ascending). Pass `maxLevels <= 0` for empty lists.
 	pub fun L2Depth(self, maxLevels: I64) -> L2Snapshot {
-		let bidsOut: List[L2Level] = []
-		let asksOut: List[L2Level] = []
-		if maxLevels > 0 {
-			var bi = self.bids.sortedPrices.Len() - 1
-			var taken: I64 = 0
-			for bi >= 0 && taken < maxLevels {
-				let p = self.bids.sortedPrices[bi]
-				match self.bids.levels.Get(p) {
-					.Some(lvl) => {
-						bidsOut.Push(L2Level{
-							priceTicks: lvl.priceTicks
-							totalQty: lvl.totalQty
-							orderCount: lvl.orderCount
-						})
-						taken += 1
-					}
-					.None => {}
-				}
-				bi -= 1
-			}
-			var ai = self.asks.sortedPrices.Len() - 1
-			taken = 0
-			for ai >= 0 && taken < maxLevels {
-				let p = self.asks.sortedPrices[ai]
-				match self.asks.levels.Get(p) {
-					.Some(lvl) => {
-						asksOut.Push(L2Level{
-							priceTicks: lvl.priceTicks
-							totalQty: lvl.totalQty
-							orderCount: lvl.orderCount
-						})
-						taken += 1
-					}
-					.None => {}
-				}
-				ai -= 1
-			}
+		if maxLevels <= 0 {
+			return L2Snapshot{ seq: self.LastSeq(); bids: []; asks: [] }
 		}
+		let bidLen = self.bids.sortedLevelIds.Len()
+		let bidCap = if maxLevels < bidLen {
+			maxLevels
+		} else {
+			bidLen
+		}
+		let bidsOut = List[L2Level].WithCapacity(bidCap)
+		var bi = bidLen - 1
+		var taken: I64 = 0
+		for taken < bidCap {
+			let lvl = self.bids.levels[self.bids.sortedLevelIds[bi]]
+			bidsOut.Push(L2Level{
+				priceTicks: lvl.priceTicks
+				totalQty: lvl.totalQty
+				orderCount: lvl.orderCount
+			})
+			bi -= 1
+			taken += 1
+		}
+
+		let askLen = self.asks.sortedLevelIds.Len()
+		let askCap = if maxLevels < askLen {
+			maxLevels
+		} else {
+			askLen
+		}
+		let asksOut = List[L2Level].WithCapacity(askCap)
+		var ai = askLen - 1
+		taken = 0
+		for taken < askCap {
+			let lvl = self.asks.levels[self.asks.sortedLevelIds[ai]]
+			asksOut.Push(L2Level{
+				priceTicks: lvl.priceTicks
+				totalQty: lvl.totalQty
+				orderCount: lvl.orderCount
+			})
+			ai -= 1
+			taken += 1
+		}
+
 		L2Snapshot{ seq: self.LastSeq(); bids: bidsOut; asks: asksOut }
 	}
 
 	/// Returns all resting L3 orders at `(side, priceTicks)` in strict FIFO priority order.
 	pub fun L3OrdersAt(self, side: Side, priceTicks: I64) -> List[Order] {
-		let out: List[Order] = []
-		let lvlOpt = match side {
-			.Buy => self.bids.levels.Get(priceTicks)
-			.Sell => self.asks.levels.Get(priceTicks)
-		}
-		match lvlOpt {
-			.Some(lvl) => {
-				var cur = lvl.head
-				for cur >= 0 {
-					let node = self.nodes[cur]
-					out.Push(node.order)
-					cur = node.next
+		match side {
+			.Buy => match self.bids.priceIndex.Get(priceTicks) {
+				.Some(lvlIdx) => {
+					let lvl = self.bids.levels[lvlIdx]
+					let out = List[Order].WithCapacity(lvl.orderCount)
+					var cur = lvl.head
+					for cur >= 0 {
+						out.Push(self.nodes[cur].order)
+						cur = self.nodes[cur].next
+					}
+					out
 				}
+				.None => []
 			}
-			.None => {}
+			.Sell => match self.asks.priceIndex.Get(priceTicks) {
+				.Some(lvlIdx) => {
+					let lvl = self.asks.levels[lvlIdx]
+					let out = List[Order].WithCapacity(lvl.orderCount)
+					var cur = lvl.head
+					for cur >= 0 {
+						out.Push(self.nodes[cur].order)
+						cur = self.nodes[cur].next
+					}
+					out
+				}
+				.None => []
+			}
 		}
-		out
 	}
 
 	/// Estimates exact integer-tick market impact and VWAP for sweeping `qty` lots on `side`
@@ -445,9 +506,9 @@ def OrderBook {
 			.Sell => true
 		}
 		let pricesLen = if sweepBids {
-			self.bids.sortedPrices.Len()
+			self.bids.sortedLevelIds.Len()
 		} else {
-			self.asks.sortedPrices.Len()
+			self.asks.sortedLevelIds.Len()
 		}
 		if pricesLen == 0 {
 			return .Ok(MarketImpact{
@@ -475,39 +536,50 @@ def OrderBook {
 		var levelsConsumed: I64 = 0
 
 		var idx = pricesLen - 1
-		for idx >= 0 && remaining > 0 {
-			let p = if sweepBids {
-				self.bids.sortedPrices[idx]
-			} else {
-				self.asks.sortedPrices[idx]
-			}
-			let lvlOpt = if sweepBids {
-				self.bids.levels.Get(p)
-			} else {
-				self.asks.levels.Get(p)
-			}
-			match lvlOpt {
-				.Some(lvl) => {
-					if lvl.totalQty > 0 {
-						let take = if remaining < lvl.totalQty {
-							remaining
-						} else {
-							lvl.totalQty
-						}
-						if levelsConsumed == 0 {
-							bestPrice = lvl.priceTicks
-						}
-						worstPrice = lvl.priceTicks
-						levelsConsumed += 1
-						fillable = try CheckedAddI64(fillable, take)
-						let levelNotional = MulI64ToI128(lvl.priceTicks, take)
-						totalNotional = try CheckedAddI128(totalNotional, levelNotional)
-						remaining -= take
+		if sweepBids {
+			let ids = self.bids.sortedLevelIds.AsSlice()
+			let lvls = self.bids.levels.AsSlice()
+			for idx >= 0 && remaining > 0 {
+				let lvl = lvls[ids[idx]]
+				if lvl.totalQty > 0 {
+					let take = if remaining < lvl.totalQty {
+						remaining
+					} else {
+						lvl.totalQty
 					}
+					if levelsConsumed == 0 {
+						bestPrice = lvl.priceTicks
+					}
+					worstPrice = lvl.priceTicks
+					levelsConsumed += 1
+					fillable += take
+					totalNotional = try CheckedAddI128(totalNotional, MulI64ToI128(lvl.priceTicks, take))
+					remaining -= take
 				}
-				.None => {}
+				idx -= 1
 			}
-			idx -= 1
+		} else {
+			let ids = self.asks.sortedLevelIds.AsSlice()
+			let lvls = self.asks.levels.AsSlice()
+			for idx >= 0 && remaining > 0 {
+				let lvl = lvls[ids[idx]]
+				if lvl.totalQty > 0 {
+					let take = if remaining < lvl.totalQty {
+						remaining
+					} else {
+						lvl.totalQty
+					}
+					if levelsConsumed == 0 {
+						bestPrice = lvl.priceTicks
+					}
+					worstPrice = lvl.priceTicks
+					levelsConsumed += 1
+					fillable += take
+					totalNotional = try CheckedAddI128(totalNotional, MulI64ToI128(lvl.priceTicks, take))
+					remaining -= take
+				}
+				idx -= 1
+			}
 		}
 
 		if fillable == 0 {
@@ -601,7 +673,8 @@ def OrderBook {
 			}
 		}
 
-		// Pre-check passive level totalQty overflow when order can rest without crossing.
+		// Pre-check passive level totalQty overflow when order can rest without crossing,
+		// caching the resolved level index to avoid a duplicate priceIndex lookup on insert.
 		let canRest = match req.orderType {
 			.Limit => match req.tif {
 				.GTC => true
@@ -611,12 +684,29 @@ def OrderBook {
 			.Market => false
 		}
 		let wouldCross = self.WouldCross(req.side, req.orderType, req.priceTicks)
+		var knownPassiveLvlIdx: I64 = -2
 		if canRest && !wouldCross {
-			try self.CheckLevelQtyAdd(req.side, req.priceTicks, req.qty)
+			let lvlOpt = match req.side {
+				.Buy => self.bids.priceIndex.Get(req.priceTicks)
+				.Sell => self.asks.priceIndex.Get(req.priceTicks)
+			}
+			match lvlOpt {
+				.Some(lvlIdx) => {
+					let curQty = match req.side {
+						.Buy => self.bids.levels[lvlIdx].totalQty
+						.Sell => self.asks.levels[lvlIdx].totalQty
+					}
+					_ = try CheckedAddI64(curQty, req.qty)
+					knownPassiveLvlIdx = lvlIdx
+				}
+				.None => {
+					knownPassiveLvlIdx = -1
+				}
+			}
 		}
 
 		let trades: List[Trade] = []
-		let events: List[BookEvent] = []
+		let events = List[BookEvent].WithCapacity(if wouldCross { 4 } else { 1 })
 
 		// PostOnly: reject without mutation if it would cross the spread.
 		if req.tif.Eq(.PostOnly) && wouldCross {
@@ -718,7 +808,33 @@ def OrderBook {
 		}
 		self.EmitEvent(events, accEv)
 
-		// Execute matching loop (skipped for non-crossing orders).
+		// Fast path for non-crossing resting orders (skip MatchOutcome + redundant Map lookup).
+		if !wouldCross && canRest {
+			let resting = Order{
+				id: req.id
+				accountId: req.accountId
+				side: req.side
+				priceTicks: req.priceTicks
+				qty: req.qty
+				filledQty: 0
+				seq: orderSeq
+				timestampNs: req.timestampNs
+				stp: req.stp
+				status: .New
+			}
+			try self.InsertRestingOrderKnown(resting, knownPassiveLvlIdx)
+			return .Ok(SubmitResult{
+				orderId: req.id
+				status: .New
+				filledQty: 0
+				remainingQty: req.qty
+				trades: trades
+				events: events
+				rejectReason: .None
+			})
+		}
+
+		// Execute matching loop (skipped for non-crossing IOC orders).
 		var outcome = MatchOutcome{
 			filledQty: 0
 			remainingQty: req.qty
@@ -832,7 +948,7 @@ def OrderBook {
 		})
 	}
 
-	/// Cancels a resting order by ID in O(1) time.
+	/// Cancels a resting order by ID in O(1) time with zero price-level hash lookups.
 	pub fun Cancel(var self, orderId: U64, timestampNs: I64) -> CancelResult ! BookError {
 		let idx = match self.orderIndex.Get(orderId) {
 			.Some(i) => i
@@ -888,7 +1004,7 @@ def OrderBook {
 		}
 
 		let trades: List[Trade] = []
-		let events: List[BookEvent] = []
+		let events = List[BookEvent].WithCapacity(1)
 		let oldPrice = oldOrder.priceTicks
 		let oldQty = oldOrder.qty
 
@@ -896,10 +1012,9 @@ def OrderBook {
 		if newPriceTicks == oldPrice && newQty <= oldQty {
 			let qtyReduction = oldQty - newQty
 			if qtyReduction > 0 {
-				var node = self.nodes[idx]
-				node.order.qty = newQty
-				self.nodes.Set(idx, node)
-				try self.AdjustLevelTotalQty(oldOrder.side, oldPrice, -qtyReduction)
+				let lvlIdx = self.nodes[idx].levelIdx
+				self.nodes[idx].order.qty = newQty
+				try self.AdjustLevelTotalQtyByIdx(oldOrder.side, lvlIdx, -qtyReduction)
 			}
 			let modEv = BookEvent.Modified{
 				seq: self.AllocSeq()
@@ -913,13 +1028,12 @@ def OrderBook {
 				timestampNs: timestampNs
 			}
 			self.EmitEvent(events, modEv)
-			let updated = self.nodes[idx].order
 			return .Ok(ModifyResult{
-				orderId: updated.id
-				status: updated.status
+				orderId: oldOrder.id
+				status: oldOrder.status
 				priorityPreserved: true
-				filledQty: updated.filledQty
-				remainingQty: updated.RemainingQty()
+				filledQty: oldOrder.filledQty
+				remainingQty: newQty - oldOrder.filledQty
 				trades: trades
 				events: events
 			})
@@ -931,7 +1045,7 @@ def OrderBook {
 		if !wouldCross {
 			if newPriceTicks == oldPrice {
 				let delta = newQty - oldQty
-				try self.CheckLevelQtyAdd(oldOrder.side, oldPrice, delta)
+				try self.CheckLevelQtyAddByIdx(oldOrder.side, self.nodes[idx].levelIdx, delta)
 			} else {
 				try self.CheckLevelQtyAdd(oldOrder.side, newPriceTicks, newRemaining)
 			}
@@ -1043,37 +1157,25 @@ def OrderBook {
 	/// (bids in price-descending FIFO order, asks in price-ascending FIFO order).
 	pub fun CreateSnapshot(self) -> BookSnapshot {
 		let bidsOut: List[Order] = []
-		var bi = self.bids.sortedPrices.Len() - 1
+		var bi = self.bids.sortedLevelIds.Len() - 1
 		for bi >= 0 {
-			let p = self.bids.sortedPrices[bi]
-			match self.bids.levels.Get(p) {
-				.Some(lvl) => {
-					var cur = lvl.head
-					for cur >= 0 {
-						let node = self.nodes[cur]
-						bidsOut.Push(node.order)
-						cur = node.next
-					}
-				}
-				.None => {}
+			let lvlIdx = self.bids.sortedLevelIds[bi]
+			var cur = self.bids.levels[lvlIdx].head
+			for cur >= 0 {
+				bidsOut.Push(self.nodes[cur].order)
+				cur = self.nodes[cur].next
 			}
 			bi -= 1
 		}
 
 		let asksOut: List[Order] = []
-		var ai = self.asks.sortedPrices.Len() - 1
+		var ai = self.asks.sortedLevelIds.Len() - 1
 		for ai >= 0 {
-			let p = self.asks.sortedPrices[ai]
-			match self.asks.levels.Get(p) {
-				.Some(lvl) => {
-					var cur = lvl.head
-					for cur >= 0 {
-						let node = self.nodes[cur]
-						asksOut.Push(node.order)
-						cur = node.next
-					}
-				}
-				.None => {}
+			let lvlIdx = self.asks.sortedLevelIds[ai]
+			var cur = self.asks.levels[lvlIdx].head
+			for cur >= 0 {
+				asksOut.Push(self.nodes[cur].order)
+				cur = self.nodes[cur].next
 			}
 			ai -= 1
 		}
@@ -1172,14 +1274,14 @@ def OrderBook {
 				}
 				if priorityPreserved {
 					let delta = oldQty - newQty
-					var node = self.nodes[idx]
-					if newQty <= node.order.filledQty {
+					if newQty <= self.nodes[idx].order.filledQty {
 						return .Err(BookError.New(.ReplayMismatch, "modified newQty <= filledQty"))
 					}
-					node.order.qty = newQty
-					self.nodes.Set(idx, node)
+					let side = self.nodes[idx].order.side
+					let lvlIdx = self.nodes[idx].levelIdx
+					self.nodes[idx].order.qty = newQty
 					if delta != 0 {
-						try self.AdjustLevelTotalQty(node.order.side, node.order.priceTicks, -delta)
+						try self.AdjustLevelTotalQtyByIdx(side, lvlIdx, -delta)
 					}
 				} else {
 					let oldOrder = self.nodes[idx].order
@@ -1284,18 +1386,21 @@ def OrderBook {
 
 	// --- Private helpers ---
 
+	@Inline
 	fun AllocSeq(var self) -> U64 {
 		let s = self.nextSeq
 		self.nextSeq += 1u64
 		s
 	}
 
+	@Inline
 	fun AllocOrderSeq(var self) -> U64 {
 		let s = self.nextOrderSeq
 		self.nextOrderSeq += 1u64
 		s
 	}
 
+	@Inline
 	fun EmitEvent(var self, out: List[BookEvent], ev: BookEvent) {
 		out.Push(ev)
 		if self.recordEvents {
@@ -1303,6 +1408,7 @@ def OrderBook {
 		}
 	}
 
+	@Inline
 	fun OpposingIsEmpty(self, takerSide: Side) -> Bool {
 		match takerSide {
 			.Buy => self.asks.IsEmpty()
@@ -1310,22 +1416,24 @@ def OrderBook {
 		}
 	}
 
+	@Inline
 	fun WouldCross(self, takerSide: Side, orderType: OrderType, priceTicks: I64) -> Bool {
 		match orderType {
 			.Market => !self.OpposingIsEmpty(takerSide)
 			.Limit => match takerSide {
-				.Buy => match self.asks.BestPrice() {
-					.Some(bestAsk) => priceTicks >= bestAsk
-					.None => false
+				.Buy => {
+					let n = self.asks.sortedPrices.Len()
+					n > 0 && priceTicks >= self.asks.sortedPrices[n - 1]
 				}
-				.Sell => match self.bids.BestPrice() {
-					.Some(bestBid) => priceTicks <= bestBid
-					.None => false
+				.Sell => {
+					let n = self.bids.sortedPrices.Len()
+					n > 0 && priceTicks <= self.bids.sortedPrices[n - 1]
 				}
 			}
 		}
 	}
 
+	@Inline
 	fun PriceCrosses(takerSide: Side, orderType: OrderType, takerPrice: I64, makerPrice: I64) -> Bool {
 		match orderType {
 			.Market => true
@@ -1338,37 +1446,50 @@ def OrderBook {
 
 	fun CheckLevelQtyAdd(self, side: Side, priceTicks: I64, deltaQty: I64) -> Unit ! BookError {
 		let lvlOpt = match side {
-			.Buy => self.bids.levels.Get(priceTicks)
-			.Sell => self.asks.levels.Get(priceTicks)
+			.Buy => self.bids.priceIndex.Get(priceTicks)
+			.Sell => self.asks.priceIndex.Get(priceTicks)
 		}
 		match lvlOpt {
-			.Some(lvl) => {
-				_ = try CheckedAddI64(lvl.totalQty, deltaQty)
-				.Ok(.())
-			}
+			.Some(lvlIdx) => self.CheckLevelQtyAddByIdx(side, lvlIdx, deltaQty)
 			.None => .Ok(.())
 		}
 	}
 
-	fun AdjustLevelTotalQty(var self, side: Side, priceTicks: I64, delta: I64) -> Unit ! BookError {
-		let lvlOpt = match side {
-			.Buy => self.bids.levels.Get(priceTicks)
-			.Sell => self.asks.levels.Get(priceTicks)
+	@Inline
+	fun CheckLevelQtyAddByIdx(self, side: Side, lvlIdx: I64, deltaQty: I64) -> Unit ! BookError {
+		let totalQty = match side {
+			.Buy => self.bids.levels[lvlIdx].totalQty
+			.Sell => self.asks.levels[lvlIdx].totalQty
 		}
-		match lvlOpt {
-			.Some(lvl) => {
-				var updated = lvl
-				updated.totalQty = try CheckedAddI64(updated.totalQty, delta)
-				if updated.totalQty < 0 {
+		_ = try CheckedAddI64(totalQty, deltaQty)
+		.Ok(.())
+	}
+
+	@Inline
+	fun AdjustLevelTotalQtyByIdx(var self, side: Side, lvlIdx: I64, delta: I64) -> Unit ! BookError {
+		match side {
+			.Buy => {
+				if lvlIdx < 0 || lvlIdx >= self.bids.levels.Len() || !self.bids.levels[lvlIdx].active {
+					return .Err(BookError.New(.InvariantViolation, "missing price level for qty adjustment"))
+				}
+				let next = try CheckedAddI64(self.bids.levels[lvlIdx].totalQty, delta)
+				if next < 0 {
 					return .Err(BookError.New(.InvariantViolation, "negative price level totalQty"))
 				}
-				match side {
-					.Buy => self.bids.levels.Set(priceTicks, updated)
-					.Sell => self.asks.levels.Set(priceTicks, updated)
-				}
+				self.bids.levels[lvlIdx].totalQty = next
 				.Ok(.())
 			}
-			.None => .Err(BookError.New(.InvariantViolation, "missing price level for qty adjustment"))
+			.Sell => {
+				if lvlIdx < 0 || lvlIdx >= self.asks.levels.Len() || !self.asks.levels[lvlIdx].active {
+					return .Err(BookError.New(.InvariantViolation, "missing price level for qty adjustment"))
+				}
+				let next = try CheckedAddI64(self.asks.levels[lvlIdx].totalQty, delta)
+				if next < 0 {
+					return .Err(BookError.New(.InvariantViolation, "negative price level totalQty"))
+				}
+				self.asks.levels[lvlIdx].totalQty = next
+				.Ok(.())
+			}
 		}
 	}
 
@@ -1382,6 +1503,7 @@ def OrderBook {
 		} else {
 			self.asks.sortedPrices.Len()
 		}
+		let stpNone = req.stp.Eq(.None)
 		var needed = req.qty
 		var stpEncountered = false
 		var pi = pricesLen - 1
@@ -1394,37 +1516,48 @@ def OrderBook {
 			if !OrderBook.PriceCrosses(req.side, req.orderType, req.priceTicks, price) {
 				break
 			}
-			let lvlOpt = if opposingIsBid {
-				self.bids.levels.Get(price)
+			let lvlIdx = if opposingIsBid {
+				self.bids.sortedLevelIds[pi]
 			} else {
-				self.asks.levels.Get(price)
+				self.asks.sortedLevelIds[pi]
 			}
-			match lvlOpt {
-				.Some(lvl) => {
-					var cur = lvl.head
-					for cur >= 0 && needed > 0 {
-						let maker = self.nodes[cur].order
-						if maker.accountId == req.accountId && !req.stp.Eq(.None) {
-							stpEncountered = true
-							match req.stp {
-								.None => {}
-								.CancelNewest => return .StpBlocked
-								.CancelBoth => return .StpBlocked
-								.CancelOldest => {
-									// Resting self-order would be cancelled and skipped.
-								}
-							}
-						} else {
-							let avail = maker.RemainingQty()
-							if avail >= needed {
-								return .Fillable
-							}
-							needed -= avail
-						}
-						cur = self.nodes[cur].next
-					}
+			if stpNone {
+				let lvlQty = if opposingIsBid {
+					self.bids.levels[lvlIdx].totalQty
+				} else {
+					self.asks.levels[lvlIdx].totalQty
 				}
-				.None => {}
+				if lvlQty >= needed {
+					return .Fillable
+				}
+				needed -= lvlQty
+			} else {
+				var cur = if opposingIsBid {
+					self.bids.levels[lvlIdx].head
+				} else {
+					self.asks.levels[lvlIdx].head
+				}
+				for cur >= 0 && needed > 0 {
+					let maker = self.nodes[cur].order
+					if maker.accountId == req.accountId {
+						stpEncountered = true
+						match req.stp {
+							.None => {}
+							.CancelNewest => return .StpBlocked
+							.CancelBoth => return .StpBlocked
+							.CancelOldest => {
+								// Resting self-order would be cancelled and skipped.
+							}
+						}
+					} else {
+						let avail = maker.RemainingQty()
+						if avail >= needed {
+							return .Fillable
+						}
+						needed -= avail
+					}
+					cur = self.nodes[cur].next
+				}
 			}
 			pi -= 1
 		}
@@ -1435,6 +1568,44 @@ def OrderBook {
 			return .StpBlocked
 		}
 		.InsufficientLiquidity
+	}
+
+	@Inline
+	fun FlushMatchedLevel(
+		var self,
+		opposingIsBid: Bool,
+		bestPrice: I64,
+		lvlIdx: I64,
+		head: I64,
+		totalQty: I64,
+		orderCount: I64,
+	) {
+		if orderCount <= 0 {
+			if opposingIsBid {
+				_ = self.bids.priceIndex.Delete(bestPrice)
+				_ = self.bids.sortedPrices.Pop()
+				_ = self.bids.sortedLevelIds.Pop()
+				self.bids.FreeLevel(lvlIdx)
+			} else {
+				_ = self.asks.priceIndex.Delete(bestPrice)
+				_ = self.asks.sortedPrices.Pop()
+				_ = self.asks.sortedLevelIds.Pop()
+				self.asks.FreeLevel(lvlIdx)
+			}
+		} else {
+			if head >= 0 {
+				self.nodes[head].prev = -1
+			}
+			if opposingIsBid {
+				self.bids.levels[lvlIdx].head = head
+				self.bids.levels[lvlIdx].totalQty = totalQty
+				self.bids.levels[lvlIdx].orderCount = orderCount
+			} else {
+				self.asks.levels[lvlIdx].head = head
+				self.asks.levels[lvlIdx].totalQty = totalQty
+				self.asks.levels[lvlIdx].orderCount = orderCount
+			}
+		}
 	}
 
 	fun MatchAgainstOpposing(
@@ -1454,45 +1625,60 @@ def OrderBook {
 			.Buy => false
 			.Sell => true
 		}
+		let stpActive = !stp.Eq(.None)
 		var remaining = initialQty
 		var filled: I64 = 0
 
 		for remaining > 0 {
-			let bestPriceOpt = if opposingIsBid {
-				self.bids.BestPrice()
+			let lastIdx = if opposingIsBid {
+				self.bids.sortedPrices.Len() - 1
 			} else {
-				self.asks.BestPrice()
+				self.asks.sortedPrices.Len() - 1
 			}
-			let bestPrice = match bestPriceOpt {
-				.Some(p) => p
-				.None => break
+			if lastIdx < 0 {
+				break
+			}
+			let bestPrice = if opposingIsBid {
+				self.bids.sortedPrices[lastIdx]
+			} else {
+				self.asks.sortedPrices[lastIdx]
 			}
 			if !OrderBook.PriceCrosses(takerSide, orderType, takerPrice, bestPrice) {
 				break
 			}
 
-			// Walk FIFO queue at bestPrice until exhausted, remaining == 0, or STP stops taker.
-			for remaining > 0 {
-				let lvlOpt = if opposingIsBid {
-					self.bids.levels.Get(bestPrice)
-				} else {
-					self.asks.levels.Get(bestPrice)
-				}
-				let lvl = match lvlOpt {
-					.Some(l) => l
-					.None => break
-				}
-				if lvl.head < 0 {
-					break
-				}
-				let makerIdx = lvl.head
+			let lvlIdx = if opposingIsBid {
+				self.bids.sortedLevelIds[lastIdx]
+			} else {
+				self.asks.sortedLevelIds[lastIdx]
+			}
+			var head = if opposingIsBid {
+				self.bids.levels[lvlIdx].head
+			} else {
+				self.asks.levels[lvlIdx].head
+			}
+			var totalQty = if opposingIsBid {
+				self.bids.levels[lvlIdx].totalQty
+			} else {
+				self.asks.levels[lvlIdx].totalQty
+			}
+			var orderCount = if opposingIsBid {
+				self.bids.levels[lvlIdx].orderCount
+			} else {
+				self.asks.levels[lvlIdx].orderCount
+			}
+
+			// Walk FIFO queue directly in registers (zero price-level Map lookups per fill).
+			for remaining > 0 && head >= 0 {
+				let makerIdx = head
 				let makerOrder = self.nodes[makerIdx].order
 
 				// Self-Trade Prevention check
-				if makerOrder.accountId == takerAccountId && !stp.Eq(.None) {
+				if stpActive && makerOrder.accountId == takerAccountId {
 					match stp {
 						.None => {}
 						.CancelNewest => {
+							self.FlushMatchedLevel(opposingIsBid, bestPrice, lvlIdx, head, totalQty, orderCount)
 							return .Ok(MatchOutcome{
 								filledQty: filled
 								remainingQty: remaining
@@ -1502,7 +1688,16 @@ def OrderBook {
 						}
 						.CancelOldest => {
 							let makerRem = makerOrder.RemainingQty()
-							try self.RemoveNodeByIndex(makerIdx)
+							let nextIdx = self.nodes[makerIdx].next
+							self.nodes[makerIdx].active = false
+							self.nodes[makerIdx].levelIdx = -1
+							self.nodes[makerIdx].prev = -1
+							self.nodes[makerIdx].next = -1
+							_ = self.orderIndex.Delete(makerOrder.id)
+							self.freeSlots.Push(makerIdx)
+							head = nextIdx
+							totalQty -= makerRem
+							orderCount -= 1
 							let cEv = BookEvent.Cancelled{
 								seq: self.AllocSeq()
 								orderId: makerOrder.id
@@ -1518,7 +1713,17 @@ def OrderBook {
 						}
 						.CancelBoth => {
 							let makerRem = makerOrder.RemainingQty()
-							try self.RemoveNodeByIndex(makerIdx)
+							let nextIdx = self.nodes[makerIdx].next
+							self.nodes[makerIdx].active = false
+							self.nodes[makerIdx].levelIdx = -1
+							self.nodes[makerIdx].prev = -1
+							self.nodes[makerIdx].next = -1
+							_ = self.orderIndex.Delete(makerOrder.id)
+							self.freeSlots.Push(makerIdx)
+							head = nextIdx
+							totalQty -= makerRem
+							orderCount -= 1
+							self.FlushMatchedLevel(opposingIsBid, bestPrice, lvlIdx, head, totalQty, orderCount)
 							let cEv = BookEvent.Cancelled{
 								seq: self.AllocSeq()
 								orderId: makerOrder.id
@@ -1547,7 +1752,13 @@ def OrderBook {
 				} else {
 					makerRem
 				}
-				let newVol = try CheckedAddI128(self.totalVolume, fillQty as I128)
+				let newVol = match CheckedAddI128(self.totalVolume, fillQty as I128) {
+					.Ok(v) => v
+					.Err(e) => {
+						self.FlushMatchedLevel(opposingIsBid, bestPrice, lvlIdx, head, totalQty, orderCount)
+						return .Err(e)
+					}
+				}
 				let tradeSeq = self.AllocSeq()
 
 				self.totalVolume = newVol
@@ -1556,13 +1767,20 @@ def OrderBook {
 				filled += fillQty
 
 				if fillQty == makerRem {
-					try self.RemoveNodeByIndex(makerIdx)
+					let nextIdx = self.nodes[makerIdx].next
+					self.nodes[makerIdx].active = false
+					self.nodes[makerIdx].levelIdx = -1
+					self.nodes[makerIdx].prev = -1
+					self.nodes[makerIdx].next = -1
+					_ = self.orderIndex.Delete(makerOrder.id)
+					self.freeSlots.Push(makerIdx)
+					head = nextIdx
+					totalQty -= makerRem
+					orderCount -= 1
 				} else {
-					var mNode = self.nodes[makerIdx]
-					mNode.order.filledQty += fillQty
-					mNode.order.status = .PartiallyFilled
-					self.nodes.Set(makerIdx, mNode)
-					try self.AdjustLevelTotalQty(makerOrder.side, makerOrder.priceTicks, -fillQty)
+					self.nodes[makerIdx].order.filledQty += fillQty
+					self.nodes[makerIdx].order.status = .PartiallyFilled
+					totalQty -= fillQty
 				}
 
 				let trade = Trade{
@@ -1590,6 +1808,8 @@ def OrderBook {
 				}
 				self.EmitEvent(eventsOut, tEv)
 			}
+
+			self.FlushMatchedLevel(opposingIsBid, bestPrice, lvlIdx, head, totalQty, orderCount)
 		}
 
 		.Ok(MatchOutcome{
@@ -1600,16 +1820,18 @@ def OrderBook {
 		})
 	}
 
-	fun AllocNode(var self, order: Order) -> I64 {
+	@Inline
+	fun AllocNode(var self, order: Order, levelIdx: I64, prev: I64) -> I64 {
 		let node = OrderNode{
 			order: order
 			active: true
-			prev: -1
+			levelIdx: levelIdx
+			prev: prev
 			next: -1
 		}
 		match self.freeSlots.Pop() {
 			.Some(idx) => {
-				self.nodes.Set(idx, node)
+				self.nodes[idx] = node
 				idx
 			}
 			.None => {
@@ -1621,79 +1843,91 @@ def OrderBook {
 	}
 
 	fun InsertRestingOrder(var self, order: Order) -> Unit ! BookError {
+		self.InsertRestingOrderKnown(order, -2)
+	}
+
+	/// Inserts `order` into its side's FIFO queue.
+	/// `knownLvlIdx`: `>= 0` if already resolved by caller, `-1` if known absent, `-2` to look up.
+	fun InsertRestingOrderKnown(var self, order: Order, knownLvlIdx: I64) -> Unit ! BookError {
 		let rem = order.RemainingQty()
 		if rem <= 0 {
 			return .Err(BookError.New(.InvariantViolation, "cannot insert order with non-positive remaining qty"))
 		}
-		try self.CheckLevelQtyAdd(order.side, order.priceTicks, rem)
-		let idx = self.AllocNode(order)
-		self.orderIndex.Set(order.id, idx)
-
 		match order.side {
 			.Buy => {
-				match self.bids.levels.Get(order.priceTicks) {
-					.Some(existing) => {
-						var lvl = existing
-						let oldTail = lvl.tail
-						if oldTail >= 0 {
-							var tNode = self.nodes[oldTail]
-							tNode.next = idx
-							self.nodes.Set(oldTail, tNode)
-							var cur = self.nodes[idx]
-							cur.prev = oldTail
-							self.nodes.Set(idx, cur)
-						} else {
-							lvl.head = idx
-						}
-						lvl.tail = idx
-						lvl.totalQty = try CheckedAddI64(lvl.totalQty, rem)
-						lvl.orderCount += 1
-						self.bids.levels.Set(order.priceTicks, lvl)
+				let resolvedIdx = if knownLvlIdx >= -1 {
+					knownLvlIdx
+				} else {
+					match self.bids.priceIndex.Get(order.priceTicks) {
+						.Some(li) => li
+						.None => -1
 					}
-					.None => {
-						let lvl = PriceLevel{
-							priceTicks: order.priceTicks
-							head: idx
-							tail: idx
-							totalQty: rem
-							orderCount: 1
-						}
-						self.bids.levels.Set(order.priceTicks, lvl)
-						self.bids.InsertPrice(order.priceTicks)
+				}
+				if resolvedIdx >= 0 {
+					let newTotal = try CheckedAddI64(self.bids.levels[resolvedIdx].totalQty, rem)
+					let oldTail = self.bids.levels[resolvedIdx].tail
+					let idx = self.AllocNode(order, resolvedIdx, oldTail)
+					self.orderIndex.Set(order.id, idx)
+					if oldTail >= 0 {
+						self.nodes[oldTail].next = idx
+					} else {
+						self.bids.levels[resolvedIdx].head = idx
 					}
+					self.bids.levels[resolvedIdx].tail = idx
+					self.bids.levels[resolvedIdx].totalQty = newTotal
+					self.bids.levels[resolvedIdx].orderCount += 1
+				} else {
+					let idx = self.AllocNode(order, -1, -1)
+					let lvlIdx = self.bids.AllocLevel(PriceLevel{
+						priceTicks: order.priceTicks
+						head: idx
+						tail: idx
+						totalQty: rem
+						orderCount: 1
+						active: true
+					})
+					self.nodes[idx].levelIdx = lvlIdx
+					self.orderIndex.Set(order.id, idx)
+					self.bids.priceIndex.Set(order.priceTicks, lvlIdx)
+					self.bids.InsertPriceLevel(order.priceTicks, lvlIdx)
 				}
 			}
 			.Sell => {
-				match self.asks.levels.Get(order.priceTicks) {
-					.Some(existing) => {
-						var lvl = existing
-						let oldTail = lvl.tail
-						if oldTail >= 0 {
-							var tNode = self.nodes[oldTail]
-							tNode.next = idx
-							self.nodes.Set(oldTail, tNode)
-							var cur = self.nodes[idx]
-							cur.prev = oldTail
-							self.nodes.Set(idx, cur)
-						} else {
-							lvl.head = idx
-						}
-						lvl.tail = idx
-						lvl.totalQty = try CheckedAddI64(lvl.totalQty, rem)
-						lvl.orderCount += 1
-						self.asks.levels.Set(order.priceTicks, lvl)
+				let resolvedIdx = if knownLvlIdx >= -1 {
+					knownLvlIdx
+				} else {
+					match self.asks.priceIndex.Get(order.priceTicks) {
+						.Some(li) => li
+						.None => -1
 					}
-					.None => {
-						let lvl = PriceLevel{
-							priceTicks: order.priceTicks
-							head: idx
-							tail: idx
-							totalQty: rem
-							orderCount: 1
-						}
-						self.asks.levels.Set(order.priceTicks, lvl)
-						self.asks.InsertPrice(order.priceTicks)
+				}
+				if resolvedIdx >= 0 {
+					let newTotal = try CheckedAddI64(self.asks.levels[resolvedIdx].totalQty, rem)
+					let oldTail = self.asks.levels[resolvedIdx].tail
+					let idx = self.AllocNode(order, resolvedIdx, oldTail)
+					self.orderIndex.Set(order.id, idx)
+					if oldTail >= 0 {
+						self.nodes[oldTail].next = idx
+					} else {
+						self.asks.levels[resolvedIdx].head = idx
 					}
+					self.asks.levels[resolvedIdx].tail = idx
+					self.asks.levels[resolvedIdx].totalQty = newTotal
+					self.asks.levels[resolvedIdx].orderCount += 1
+				} else {
+					let idx = self.AllocNode(order, -1, -1)
+					let lvlIdx = self.asks.AllocLevel(PriceLevel{
+						priceTicks: order.priceTicks
+						head: idx
+						tail: idx
+						totalQty: rem
+						orderCount: 1
+						active: true
+					})
+					self.nodes[idx].levelIdx = lvlIdx
+					self.orderIndex.Set(order.id, idx)
+					self.asks.priceIndex.Set(order.priceTicks, lvlIdx)
+					self.asks.InsertPriceLevel(order.priceTicks, lvlIdx)
 				}
 			}
 		}
@@ -1701,76 +1935,65 @@ def OrderBook {
 	}
 
 	fun RemoveNodeByIndex(var self, idx: I64) -> Unit ! BookError {
-		let node = self.nodes[idx]
-		if !node.active {
+		if !self.nodes[idx].active {
 			return .Err(BookError.New(.InvariantViolation, "attempt to remove inactive node"))
 		}
-		let order = node.order
+		let order = self.nodes[idx].order
 		let rem = order.RemainingQty()
-		let prevIdx = node.prev
-		let nextIdx = node.next
+		let lvlIdx = self.nodes[idx].levelIdx
+		let prevIdx = self.nodes[idx].prev
+		let nextIdx = self.nodes[idx].next
 
 		if prevIdx >= 0 {
-			var pNode = self.nodes[prevIdx]
-			pNode.next = nextIdx
-			self.nodes.Set(prevIdx, pNode)
+			self.nodes[prevIdx].next = nextIdx
 		}
 		if nextIdx >= 0 {
-			var nNode = self.nodes[nextIdx]
-			nNode.prev = prevIdx
-			self.nodes.Set(nextIdx, nNode)
+			self.nodes[nextIdx].prev = prevIdx
 		}
 
 		match order.side {
 			.Buy => {
-				let existing = match self.bids.levels.Get(order.priceTicks) {
-					.Some(l) => l
-					.None => return .Err(BookError.New(.InvariantViolation, "missing bid level on remove"))
+				if lvlIdx < 0 || lvlIdx >= self.bids.levels.Len() || !self.bids.levels[lvlIdx].active {
+					return .Err(BookError.New(.InvariantViolation, "missing bid level on remove"))
 				}
-				var lvl = existing
-				if lvl.head == idx {
-					lvl.head = nextIdx
+				if self.bids.levels[lvlIdx].head == idx {
+					self.bids.levels[lvlIdx].head = nextIdx
 				}
-				if lvl.tail == idx {
-					lvl.tail = prevIdx
+				if self.bids.levels[lvlIdx].tail == idx {
+					self.bids.levels[lvlIdx].tail = prevIdx
 				}
-				lvl.totalQty = try CheckedSubI64(lvl.totalQty, rem)
-				lvl.orderCount -= 1
-				if lvl.orderCount <= 0 {
-					_ = self.bids.levels.Delete(order.priceTicks)
+				self.bids.levels[lvlIdx].totalQty = try CheckedSubI64(self.bids.levels[lvlIdx].totalQty, rem)
+				self.bids.levels[lvlIdx].orderCount -= 1
+				if self.bids.levels[lvlIdx].orderCount <= 0 {
+					_ = self.bids.priceIndex.Delete(order.priceTicks)
 					self.bids.RemovePrice(order.priceTicks)
-				} else {
-					self.bids.levels.Set(order.priceTicks, lvl)
+					self.bids.FreeLevel(lvlIdx)
 				}
 			}
 			.Sell => {
-				let existing = match self.asks.levels.Get(order.priceTicks) {
-					.Some(l) => l
-					.None => return .Err(BookError.New(.InvariantViolation, "missing ask level on remove"))
+				if lvlIdx < 0 || lvlIdx >= self.asks.levels.Len() || !self.asks.levels[lvlIdx].active {
+					return .Err(BookError.New(.InvariantViolation, "missing ask level on remove"))
 				}
-				var lvl = existing
-				if lvl.head == idx {
-					lvl.head = nextIdx
+				if self.asks.levels[lvlIdx].head == idx {
+					self.asks.levels[lvlIdx].head = nextIdx
 				}
-				if lvl.tail == idx {
-					lvl.tail = prevIdx
+				if self.asks.levels[lvlIdx].tail == idx {
+					self.asks.levels[lvlIdx].tail = prevIdx
 				}
-				lvl.totalQty = try CheckedSubI64(lvl.totalQty, rem)
-				lvl.orderCount -= 1
-				if lvl.orderCount <= 0 {
-					_ = self.asks.levels.Delete(order.priceTicks)
+				self.asks.levels[lvlIdx].totalQty = try CheckedSubI64(self.asks.levels[lvlIdx].totalQty, rem)
+				self.asks.levels[lvlIdx].orderCount -= 1
+				if self.asks.levels[lvlIdx].orderCount <= 0 {
+					_ = self.asks.priceIndex.Delete(order.priceTicks)
 					self.asks.RemovePrice(order.priceTicks)
-				} else {
-					self.asks.levels.Set(order.priceTicks, lvl)
+					self.asks.FreeLevel(lvlIdx)
 				}
 			}
 		}
 
-		var cleared = node
-		cleared.active = false
-		cleared.prev = -1
-		cleared.next = -1
-		self.nodes.Set(idx, cleared)
+		self.nodes[idx].active = false
+		self.nodes[idx].levelIdx = -1
+		self.nodes[idx].prev = -1
+		self.nodes[idx].next = -1
 		_ = self.orderIndex.Delete(order.id)
 		self.freeSlots.Push(idx)
 		.Ok(.())
@@ -1814,11 +2037,10 @@ def OrderBook {
 				if fillQty == rem {
 					try self.RemoveNodeByIndex(idx)
 				} else {
-					var node = self.nodes[idx]
-					node.order.filledQty += fillQty
-					node.order.status = .PartiallyFilled
-					self.nodes.Set(idx, node)
-					try self.AdjustLevelTotalQty(curOrder.side, curOrder.priceTicks, -fillQty)
+					let lvlIdx = self.nodes[idx].levelIdx
+					self.nodes[idx].order.filledQty += fillQty
+					self.nodes[idx].order.status = .PartiallyFilled
+					try self.AdjustLevelTotalQtyByIdx(curOrder.side, lvlIdx, -fillQty)
 				}
 				.Ok(.())
 			}
@@ -1837,19 +2059,30 @@ def OrderBook {
 		} else {
 			self.asks.sortedPrices
 		}
+		let levelIds = if isBid {
+			self.bids.sortedLevelIds
+		} else {
+			self.asks.sortedLevelIds
+		}
+		let priceIndex = if isBid {
+			self.bids.priceIndex
+		} else {
+			self.asks.priceIndex
+		}
 		let levels = if isBid {
 			self.bids.levels
 		} else {
 			self.asks.levels
 		}
-		if prices.Len() != levels.Len() {
-			return .Err(BookError.New(.InvariantViolation, "sortedPrices length mismatches levels map length"))
+		if prices.Len() != levelIds.Len() || prices.Len() != priceIndex.Len() {
+			return .Err(BookError.New(.InvariantViolation, "sortedPrices length mismatches level index length"))
 		}
 
 		var totalOrders: I64 = 0
 		var i: I64 = 0
 		for i < prices.Len() {
 			let p = prices[i]
+			let lvlIdx = levelIds[i]
 			if p <= 0 {
 				return .Err(BookError.New(.InvariantViolation, "non-positive price level"))
 			}
@@ -1859,11 +2092,15 @@ def OrderBook {
 					return .Err(BookError.New(.InvariantViolation, "sortedPrices ordering violated"))
 				}
 			}
-			let lvl = match levels.Get(p) {
-				.Some(l) => l
-				.None => return .Err(BookError.New(.InvariantViolation, "sortedPrices entry missing in levels map"))
+			let mappedIdx = match priceIndex.Get(p) {
+				.Some(li) => li
+				.None => return .Err(BookError.New(.InvariantViolation, "sortedPrices entry missing in priceIndex"))
 			}
-			if lvl.priceTicks != p || lvl.orderCount <= 0 || lvl.totalQty <= 0 {
+			if mappedIdx != lvlIdx || lvlIdx < 0 || lvlIdx >= levels.Len() {
+				return .Err(BookError.New(.InvariantViolation, "sortedLevelIds mismatches priceIndex"))
+			}
+			let lvl = levels[lvlIdx]
+			if !lvl.active || lvl.priceTicks != p || lvl.orderCount <= 0 || lvl.totalQty <= 0 {
 				return .Err(BookError.New(.InvariantViolation, "corrupt price level metadata"))
 			}
 			if lvl.head < 0 || lvl.tail < 0 {
@@ -1877,8 +2114,8 @@ def OrderBook {
 			var qtySum: I64 = 0
 			for cur >= 0 {
 				let node = self.nodes[cur]
-				if !node.active {
-					return .Err(BookError.New(.InvariantViolation, "inactive node inside active price level"))
+				if !node.active || node.levelIdx != lvlIdx {
+					return .Err(BookError.New(.InvariantViolation, "inactive or misindexed node inside active price level"))
 				}
 				if node.prev != prev {
 					return .Err(BookError.New(.InvariantViolation, "broken doubly-linked list prev pointer"))

@@ -830,3 +830,87 @@ fun TestExtremeI64PricesAndArenaRecycling(t: ^testing.Test) {
 	book.ClearEventLog()
 	t.Equal(book.EventLog().Len(), 0)
 }
+
+@Test
+fun TestLevelRecyclingMultiSweepStpAndCodecOomGuards(t: ^testing.Test) {
+	// 1. Multi-level sweep with STP mid-level flush (CancelNewest, CancelOldest, CancelBoth)
+	// followed by level recycling and exhaustive VerifyInvariants().
+	var book = OrderBook.New()
+	// Level 100: maker 1 (acct 1, qty 10), maker 2 (acct 9, qty 15), maker 3 (acct 2, qty 20)
+	// Level 101: maker 4 (acct 9, qty 25), maker 5 (acct 3, qty 30)
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(1u64, 1u64, .Sell, 100, 10, .GTC, .None, 1)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(2u64, 9u64, .Sell, 100, 15, .GTC, .None, 2)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(3u64, 2u64, .Sell, 100, 20, .GTC, .None, 3)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(4u64, 9u64, .Sell, 101, 25, .GTC, .None, 4)))
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(5u64, 3u64, .Sell, 101, 30, .GTC, .None, 5)))
+
+	// Sweep with CancelNewest from acct 9: fills maker 1 (10), stops at maker 2 (flushing level 100 head=2, prev=-1!).
+	let r1 = MustOk(t, book.Submit(OrderRequest.Limit(10u64, 9u64, .Buy, 101, 50, .GTC, .CancelNewest, 10)))
+	t.Assert(r1.status.Eq(.Cancelled))
+	t.Equal(r1.filledQty, 10)
+	t.Equal(t.AssertSome(book.BestAsk()), 100)
+	_ = MustOk(t, book.VerifyInvariants())
+
+	// Sweep with CancelOldest from acct 9 for qty 35: cancels maker 2, fills maker 3 (20 -> level 100 drains & recycles!),
+	// cancels maker 4 on level 101, fills 15 of maker 5 (leaving 15 on maker 5).
+	let r2 = MustOk(t, book.Submit(OrderRequest.Limit(11u64, 9u64, .Buy, 101, 35, .GTC, .CancelOldest, 11)))
+	t.Assert(r2.status.Eq(.Filled))
+	t.Equal(r2.filledQty, 35)
+	t.Equal(book.AskLevelCount(), 1)
+	t.Equal(t.AssertSome(book.BestAsk()), 101)
+	t.Equal(t.AssertSome(book.GetOrder(5u64)).RemainingQty(), 15)
+	_ = MustOk(t, book.VerifyInvariants())
+
+	// Re-create level 100 (reuses recycled level slot) and verify FOK fast-path (StpMode.None) vs STP path.
+	_ = MustOk(t, book.Submit(OrderRequest.Limit(12u64, 1u64, .Sell, 100, 10, .GTC, .None, 12)))
+	let fokNo = MustOk(t, book.Submit(OrderRequest.Limit(13u64, 5u64, .Buy, 101, 26, .FOK, .None, 13)))
+	t.Assert(fokNo.status.Eq(.Rejected))
+	t.Assert(t.AssertSome(fokNo.rejectReason).Eq(.FokInsufficientLiquidity))
+	let fokYes = MustOk(t, book.Submit(OrderRequest.Limit(14u64, 5u64, .Buy, 101, 25, .FOK, .None, 14)))
+	t.Assert(fokYes.status.Eq(.Filled))
+	t.Equal(book.OrderCount(), 0)
+	_ = MustOk(t, book.VerifyInvariants())
+
+	// 2. Verify event log replay matches live snapshot byte-for-byte after multi-level STP sweeps!
+	let liveBytes = EncodeSnapshot(book.CreateSnapshot())
+	var replayed = OrderBook.NewWithoutLog()
+	_ = MustOk(t, replayed.ReplayEvents(MustOk(t, DecodeEventLog(EncodeEventLog(book.EventLog())))))
+	t.Assert(BytesEqual(liveBytes, EncodeSnapshot(replayed.CreateSnapshot())))
+
+	// 3. Forged huge count on tiny valid-CRC event log frame must fail closed with UnexpectedEof (no OOM).
+	let tinyLog = EncodeEventLog([])
+	// Patch count (bytes 6..14) to 500000 (below MAX_DECODE_EVENTS) and recompute IEEE CRC32.
+	let forged = List[U8].WithCapacity(tinyLog.Len())
+	var idx: I64 = 0
+	for idx < tinyLog.Len() {
+		forged.Push(tinyLog[idx])
+		idx += 1
+	}
+	let fakeCount: U64 = 500000u64
+	forged.Set(6, fakeCount as U8)
+	forged.Set(7, (fakeCount >> 8u64) as U8)
+	forged.Set(8, (fakeCount >> 16u64) as U8)
+	forged.Set(9, (fakeCount >> 24u64) as U8)
+	var crc: U32 = 4294967295u32
+	var ci: I64 = 0
+	for ci < forged.Len() - 4 {
+		crc = crc ^ (forged[ci] as U32)
+		var b: I64 = 0
+		for b < 8 {
+			if (crc & 1u32) != 0u32 {
+				crc = (crc >> 1u32) ^ 3988292384u32
+			} else {
+				crc = crc >> 1u32
+			}
+			b += 1
+		}
+		ci += 1
+	}
+	crc = crc ^ 4294967295u32
+	let end = forged.Len() - 4
+	forged.Set(end, crc as U8)
+	forged.Set(end + 1, (crc >> 8u32) as U8)
+	forged.Set(end + 2, (crc >> 16u32) as U8)
+	forged.Set(end + 3, (crc >> 24u32) as U8)
+	ExpectErrKind(t, DecodeEventLog(forged), .UnexpectedEof)
+}

@@ -1,0 +1,192 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchMustOk[T](res: T ! BookError) -> T {
+	match res {
+		.Ok(v) => v
+		.Err(e) => {
+			panic e.ToString()
+		}
+	}
+}
+
+fun BuildSeededBook(levelsPerSide: I64, ordersPerLevel: I64) -> OrderBook {
+	var book = OrderBook.NewWithoutLog()
+	var oid: U64 = 1u64
+	var lvl: I64 = 0
+	for lvl < levelsPerSide {
+		var k: I64 = 0
+		for k < ordersPerLevel {
+			let acct = 1u64 + oid % 16u64
+			_ = BenchMustOk(book.Submit(OrderRequest.Limit(oid, acct, .Buy, 10000 - lvl, 100, .GTC, .None, oid as I64)))
+			oid += 1u64
+			_ = BenchMustOk(book.Submit(OrderRequest.Limit(oid, acct, .Sell, 10001 + lvl, 100, .GTC, .None, oid as I64)))
+			oid += 1u64
+			k += 1
+		}
+		lvl += 1
+	}
+	book
+}
+
+@Bench
+fun BenchSubmitPassiveGtc1k(b: ^testing.Bench) {
+	b.Iter { =>
+		var book = OrderBook.NewWithoutLog()
+		var i: I64 = 0
+		for i < 1000 {
+			let oid = (i + 1) as U64
+			let side = if (i & 1) == 0 { Side.Buy } else { Side.Sell }
+			let price = if (i & 1) == 0 {
+				10000 - i % 50
+			} else {
+				10001 + i % 50
+			}
+			_ = BenchMustOk(book.Submit(OrderRequest.Limit(oid, 1u64, side, price, 50, .GTC, .None, i)))
+			i += 1
+		}
+		b.Keep(book.OrderCount())
+	}
+}
+
+@Bench
+fun BenchSubmitMatchSweep1k(b: ^testing.Bench) {
+	b.Iter { =>
+		var book = OrderBook.NewWithoutLog()
+		var oid: U64 = 1u64
+		var i: I64 = 0
+		for i < 1000 {
+			// Rest 1,000 asks across 20 levels (50 orders/level, qty 10 each).
+			let price = 10001 + i % 20
+			let acct = 1u64 + oid % 8u64
+			_ = BenchMustOk(book.Submit(OrderRequest.Limit(oid, acct, .Sell, price, 10, .GTC, .None, i)))
+			oid += 1u64
+			i += 1
+		}
+		var j: I64 = 0
+		for j < 100 {
+			// Sweep all 1,000 asks with 100 aggressive Buy orders (10 fills per sweep).
+			let res = BenchMustOk(book.Submit(OrderRequest.Limit(oid, 99u64, .Buy, 10050, 100, .IOC, .CancelNewest, 1000 + j)))
+			b.Keep(res.filledQty)
+			oid += 1u64
+			j += 1
+		}
+		b.Keep(book.TotalTradeCount())
+	}
+}
+
+@Bench
+fun BenchModifyAndCancel500(b: ^testing.Bench) {
+	b.Iter { =>
+		var book = BuildSeededBook(25, 10)
+		var modified: I64 = 0
+		var i: I64 = 1
+		for i <= 250 {
+			let oid = (i * 2 - 1) as U64
+			let price = 10000 - (i - 1) / 10
+			let mr = BenchMustOk(book.Modify(oid, price, 60, 10000 + i))
+			modified += mr.remainingQty
+			i += 1
+		}
+		var cancelled: I64 = 0
+		var j: I64 = 1
+		for j <= 250 {
+			let oid = (j * 2) as U64
+			let cr = BenchMustOk(book.Cancel(oid, 20000 + j))
+			cancelled += cr.cancelledQty
+			j += 1
+		}
+		b.Keep(modified + cancelled)
+	}
+}
+
+@Bench
+fun BenchL2Depth20(b: ^testing.Bench) {
+	let book = BuildSeededBook(100, 4)
+	b.Iter { =>
+		let snap = book.L2Depth(20)
+		b.Keep(snap.bids.Len() + snap.asks.Len())
+	}
+}
+
+@Bench
+fun BenchMarketImpactVwap50(b: ^testing.Bench) {
+	let book = BuildSeededBook(100, 4)
+	b.Iter { =>
+		let imp = BenchMustOk(book.EstimateMarketImpact(.Buy, 20000))
+		b.Keep(imp.vwapTicks + imp.slippageBps)
+	}
+}
+
+@Bench
+fun BenchEncodeSnapshot200(b: ^testing.Bench) {
+	let book = BuildSeededBook(50, 2)
+	let snap = book.CreateSnapshot()
+	let sample = EncodeSnapshot(snap)
+	b.SetBytes(sample.Len())
+	b.Iter { =>
+		let out = EncodeSnapshot(snap)
+		b.Keep(out.Len())
+	}
+}
+
+@Bench
+fun BenchDecodeSnapshot200(b: ^testing.Bench) {
+	let book = BuildSeededBook(50, 2)
+	let encoded = EncodeSnapshot(book.CreateSnapshot())
+	b.SetBytes(encoded.Len())
+	b.Iter { =>
+		let dec = BenchMustOk(DecodeSnapshot(encoded))
+		b.Keep(dec.bids.Len() + dec.asks.Len())
+	}
+}
+
+@Bench
+fun BenchEncodeEventLog500(b: ^testing.Bench) {
+	var book = OrderBook.New()
+	var oid: U64 = 1u64
+	var i: I64 = 0
+	for i < 200 {
+		_ = BenchMustOk(book.Submit(OrderRequest.Limit(oid, 1u64, .Sell, 10001 + i % 10, 20, .GTC, .None, i)))
+		oid += 1u64
+		i += 1
+	}
+	var j: I64 = 0
+	for j < 100 {
+		_ = BenchMustOk(book.Submit(OrderRequest.Limit(oid, 2u64, .Buy, 10010, 35, .IOC, .None, 200 + j)))
+		oid += 1u64
+		j += 1
+	}
+	let log = book.EventLog()
+	let sample = EncodeEventLog(log)
+	b.SetBytes(sample.Len())
+	b.Iter { =>
+		let out = EncodeEventLog(log)
+		b.Keep(out.Len())
+	}
+}
+
+@Bench
+fun BenchDecodeEventLog500(b: ^testing.Bench) {
+	var book = OrderBook.New()
+	var oid: U64 = 1u64
+	var i: I64 = 0
+	for i < 200 {
+		_ = BenchMustOk(book.Submit(OrderRequest.Limit(oid, 1u64, .Sell, 10001 + i % 10, 20, .GTC, .None, i)))
+		oid += 1u64
+		i += 1
+	}
+	var j: I64 = 0
+	for j < 100 {
+		_ = BenchMustOk(book.Submit(OrderRequest.Limit(oid, 2u64, .Buy, 10010, 35, .IOC, .None, 200 + j)))
+		oid += 1u64
+		j += 1
+	}
+	let encoded = EncodeEventLog(book.EventLog())
+	b.SetBytes(encoded.Len())
+	b.Iter { =>
+		let dec = BenchMustOk(DecodeEventLog(encoded))
+		b.Keep(dec.Len())
+	}
+}
