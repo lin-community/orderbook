@@ -1,0 +1,342 @@
+//! Hot matching loop, FOK pre-flight feasibility check, and Self-Trade Prevention
+//! (STP) enforcement for `OrderBook`.
+
+import orderbook.types {
+	BookError
+	BookEvent
+	CheckedAddI128
+	OrderRequest
+	OrderType
+	Side
+	StpMode
+	Trade
+}
+
+def OrderBook {
+	fun CheckFokFillable(self, req: OrderRequest) -> FokCheck {
+		let opposingIsBid = match req.side {
+			.Buy => false
+			.Sell => true
+		}
+		let pricesLen = if opposingIsBid {
+			self.bids.sortedPrices.Len()
+		} else {
+			self.asks.sortedPrices.Len()
+		}
+		let stpNone = req.stp.Eq(.None)
+		var needed = req.qty
+		var stpEncountered = false
+		var pi = pricesLen - 1
+		for pi >= 0 && needed > 0 {
+			let price = if opposingIsBid {
+				self.bids.sortedPrices[pi]
+			} else {
+				self.asks.sortedPrices[pi]
+			}
+			if !OrderBook.PriceCrosses(req.side, req.orderType, req.priceTicks, price) {
+				break
+			}
+			let lvlIdx = if opposingIsBid {
+				self.bids.sortedLevelIds[pi]
+			} else {
+				self.asks.sortedLevelIds[pi]
+			}
+			if stpNone {
+				let lvlQty = if opposingIsBid {
+					self.bids.levels[lvlIdx].totalQty
+				} else {
+					self.asks.levels[lvlIdx].totalQty
+				}
+				if lvlQty >= needed {
+					return .Fillable
+				}
+				needed -= lvlQty
+			} else {
+				var cur = if opposingIsBid {
+					self.bids.levels[lvlIdx].head
+				} else {
+					self.asks.levels[lvlIdx].head
+				}
+				for cur >= 0 && needed > 0 {
+					let maker = self.nodes[cur].order
+					if maker.accountId == req.accountId {
+						stpEncountered = true
+						match req.stp {
+							.None => {}
+							.CancelNewest => return .StpBlocked
+							.CancelBoth => return .StpBlocked
+							.CancelOldest => {
+								// Resting self-order would be cancelled and skipped.
+							}
+						}
+					} else {
+						let avail = maker.RemainingQty()
+						if avail >= needed {
+							return .Fillable
+						}
+						needed -= avail
+					}
+					cur = self.nodes[cur].next
+				}
+			}
+			pi -= 1
+		}
+		if needed <= 0 {
+			return .Fillable
+		}
+		if stpEncountered {
+			return .StpBlocked
+		}
+		.InsufficientLiquidity
+	}
+
+	@Inline
+	fun FlushMatchedLevel(
+		var self,
+		opposingIsBid: Bool,
+		bestPrice: I64,
+		lvlIdx: I64,
+		head: I64,
+		totalQty: I64,
+		orderCount: I64,
+	) {
+		if orderCount <= 0 {
+			if opposingIsBid {
+				_ = self.bids.priceIndex.Delete(bestPrice)
+				_ = self.bids.sortedPrices.Pop()
+				_ = self.bids.sortedLevelIds.Pop()
+				self.bids.FreeLevel(lvlIdx)
+			} else {
+				_ = self.asks.priceIndex.Delete(bestPrice)
+				_ = self.asks.sortedPrices.Pop()
+				_ = self.asks.sortedLevelIds.Pop()
+				self.asks.FreeLevel(lvlIdx)
+			}
+		} else {
+			if head >= 0 {
+				self.nodes[head].prev = -1
+			}
+			if opposingIsBid {
+				self.bids.levels[lvlIdx].head = head
+				self.bids.levels[lvlIdx].totalQty = totalQty
+				self.bids.levels[lvlIdx].orderCount = orderCount
+			} else {
+				self.asks.levels[lvlIdx].head = head
+				self.asks.levels[lvlIdx].totalQty = totalQty
+				self.asks.levels[lvlIdx].orderCount = orderCount
+			}
+		}
+	}
+
+	fun MatchAgainstOpposing(
+		var self,
+		takerOrderId: U64,
+		takerAccountId: U64,
+		takerSide: Side,
+		orderType: OrderType,
+		takerPrice: I64,
+		initialQty: I64,
+		stp: StpMode,
+		timestampNs: I64,
+		tradesOut: List[Trade],
+		eventsOut: List[BookEvent],
+	) -> MatchOutcome ! BookError {
+		let opposingIsBid = match takerSide {
+			.Buy => false
+			.Sell => true
+		}
+		let stpActive = !stp.Eq(.None)
+		var remaining = initialQty
+		var filled: I64 = 0
+
+		for remaining > 0 {
+			let lastIdx = if opposingIsBid {
+				self.bids.sortedPrices.Len() - 1
+			} else {
+				self.asks.sortedPrices.Len() - 1
+			}
+			if lastIdx < 0 {
+				break
+			}
+			let bestPrice = if opposingIsBid {
+				self.bids.sortedPrices[lastIdx]
+			} else {
+				self.asks.sortedPrices[lastIdx]
+			}
+			if !OrderBook.PriceCrosses(takerSide, orderType, takerPrice, bestPrice) {
+				break
+			}
+
+			let lvlIdx = if opposingIsBid {
+				self.bids.sortedLevelIds[lastIdx]
+			} else {
+				self.asks.sortedLevelIds[lastIdx]
+			}
+			var head = if opposingIsBid {
+				self.bids.levels[lvlIdx].head
+			} else {
+				self.asks.levels[lvlIdx].head
+			}
+			var totalQty = if opposingIsBid {
+				self.bids.levels[lvlIdx].totalQty
+			} else {
+				self.asks.levels[lvlIdx].totalQty
+			}
+			var orderCount = if opposingIsBid {
+				self.bids.levels[lvlIdx].orderCount
+			} else {
+				self.asks.levels[lvlIdx].orderCount
+			}
+
+			// Walk FIFO queue directly in registers (zero price-level Map lookups per fill).
+			for remaining > 0 && head >= 0 {
+				let makerIdx = head
+				let makerOrder = self.nodes[makerIdx].order
+
+				// Self-Trade Prevention check
+				if stpActive && makerOrder.accountId == takerAccountId {
+					match stp {
+						.None => {}
+						.CancelNewest => {
+							self.FlushMatchedLevel(opposingIsBid, bestPrice, lvlIdx, head, totalQty, orderCount)
+							return .Ok(MatchOutcome{
+								filledQty: filled
+								remainingQty: remaining
+								cancelledByStp: true
+								stpReason: .StpCancelNewest
+							})
+						}
+						.CancelOldest => {
+							let makerRem = makerOrder.RemainingQty()
+							let nextIdx = self.nodes[makerIdx].next
+							self.nodes[makerIdx].active = false
+							self.nodes[makerIdx].levelIdx = -1
+							self.nodes[makerIdx].prev = -1
+							self.nodes[makerIdx].next = -1
+							_ = self.orderIndex.Delete(makerOrder.id)
+							self.freeSlots.Push(makerIdx)
+							head = nextIdx
+							totalQty -= makerRem
+							orderCount -= 1
+							let cEv = BookEvent.Cancelled{
+								seq: self.AllocSeq()
+								orderId: makerOrder.id
+								accountId: makerOrder.accountId
+								side: makerOrder.side
+								priceTicks: makerOrder.priceTicks
+								remainingQty: makerRem
+								reason: .StpCancelOldest
+								timestampNs: timestampNs
+							}
+							self.EmitEvent(eventsOut, cEv)
+							continue
+						}
+						.CancelBoth => {
+							let makerRem = makerOrder.RemainingQty()
+							let nextIdx = self.nodes[makerIdx].next
+							self.nodes[makerIdx].active = false
+							self.nodes[makerIdx].levelIdx = -1
+							self.nodes[makerIdx].prev = -1
+							self.nodes[makerIdx].next = -1
+							_ = self.orderIndex.Delete(makerOrder.id)
+							self.freeSlots.Push(makerIdx)
+							head = nextIdx
+							totalQty -= makerRem
+							orderCount -= 1
+							self.FlushMatchedLevel(opposingIsBid, bestPrice, lvlIdx, head, totalQty, orderCount)
+							let cEv = BookEvent.Cancelled{
+								seq: self.AllocSeq()
+								orderId: makerOrder.id
+								accountId: makerOrder.accountId
+								side: makerOrder.side
+								priceTicks: makerOrder.priceTicks
+								remainingQty: makerRem
+								reason: .StpCancelBoth
+								timestampNs: timestampNs
+							}
+							self.EmitEvent(eventsOut, cEv)
+							return .Ok(MatchOutcome{
+								filledQty: filled
+								remainingQty: remaining
+								cancelledByStp: true
+								stpReason: .StpCancelBoth
+							})
+						}
+					}
+				}
+
+				// Execute trade at maker's resting price.
+				let makerRem = makerOrder.RemainingQty()
+				let fillQty = if remaining < makerRem {
+					remaining
+				} else {
+					makerRem
+				}
+				let newVol = match CheckedAddI128(self.totalVolume, fillQty as I128) {
+					.Ok(v) => v
+					.Err(e) => {
+						self.FlushMatchedLevel(opposingIsBid, bestPrice, lvlIdx, head, totalQty, orderCount)
+						return .Err(e)
+					}
+				}
+				let tradeSeq = self.AllocSeq()
+
+				self.totalVolume = newVol
+				self.totalTradeCount += 1u64
+				remaining -= fillQty
+				filled += fillQty
+
+				if fillQty == makerRem {
+					let nextIdx = self.nodes[makerIdx].next
+					self.nodes[makerIdx].active = false
+					self.nodes[makerIdx].levelIdx = -1
+					self.nodes[makerIdx].prev = -1
+					self.nodes[makerIdx].next = -1
+					_ = self.orderIndex.Delete(makerOrder.id)
+					self.freeSlots.Push(makerIdx)
+					head = nextIdx
+					totalQty -= makerRem
+					orderCount -= 1
+				} else {
+					self.nodes[makerIdx].order.filledQty += fillQty
+					self.nodes[makerIdx].order.status = .PartiallyFilled
+					totalQty -= fillQty
+				}
+
+				let trade = Trade{
+					seq: tradeSeq
+					makerOrderId: makerOrder.id
+					takerOrderId: takerOrderId
+					makerAccountId: makerOrder.accountId
+					takerAccountId: takerAccountId
+					takerSide: takerSide
+					priceTicks: makerOrder.priceTicks
+					qty: fillQty
+					timestampNs: timestampNs
+				}
+				tradesOut.Push(trade)
+				let tEv = BookEvent.Trade{
+					seq: tradeSeq
+					makerOrderId: makerOrder.id
+					takerOrderId: takerOrderId
+					makerAccountId: makerOrder.accountId
+					takerAccountId: takerAccountId
+					takerSide: takerSide
+					priceTicks: makerOrder.priceTicks
+					qty: fillQty
+					timestampNs: timestampNs
+				}
+				self.EmitEvent(eventsOut, tEv)
+			}
+
+			self.FlushMatchedLevel(opposingIsBid, bestPrice, lvlIdx, head, totalQty, orderCount)
+		}
+
+		.Ok(MatchOutcome{
+			filledQty: filled
+			remainingQty: remaining
+			cancelledByStp: false
+			stpReason: .StpCancelNewest
+		})
+	}
+}

@@ -1,0 +1,202 @@
+//! Enum-discriminant and boolean tag encoders/decoders for `orderbook.codec`.
+
+import orderbook.types {
+	BookError
+	CancelReason
+	OrderStatus
+	OrderType
+	RejectReason
+	Side
+	StpMode
+	TimeInForce
+}
+
+@NoGC
+@Inline
+fun EncodeSide(s: Side) -> U8 {
+	match s {
+		.Buy => 1u8
+		.Sell => 2u8
+	}
+}
+
+@Inline
+fun DecodeSide(b: U8) -> Side ! BookError {
+	if b == 1u8 {
+		.Ok(.Buy)
+	} else if b == 2u8 {
+		.Ok(.Sell)
+	} else {
+		.Err(BookError.New(.InvalidFormat, "orderbook codec: invalid Side tag"))
+	}
+}
+
+@NoGC
+@Inline
+fun EncodeOrderType(t: OrderType) -> U8 {
+	match t {
+		.Limit => 1u8
+		.Market => 2u8
+	}
+}
+
+@Inline
+fun DecodeOrderType(b: U8) -> OrderType ! BookError {
+	if b == 1u8 {
+		.Ok(.Limit)
+	} else if b == 2u8 {
+		.Ok(.Market)
+	} else {
+		.Err(BookError.New(.InvalidFormat, "orderbook codec: invalid OrderType tag"))
+	}
+}
+
+@NoGC
+@Inline
+fun EncodeTif(t: TimeInForce) -> U8 {
+	match t {
+		.GTC => 1u8
+		.IOC => 2u8
+		.FOK => 3u8
+		.PostOnly => 4u8
+	}
+}
+
+@Inline
+fun DecodeTif(b: U8) -> TimeInForce ! BookError {
+	if b == 1u8 {
+		.Ok(.GTC)
+	} else if b == 2u8 {
+		.Ok(.IOC)
+	} else if b == 3u8 {
+		.Ok(.FOK)
+	} else if b == 4u8 {
+		.Ok(.PostOnly)
+	} else {
+		.Err(BookError.New(.InvalidFormat, "orderbook codec: invalid TimeInForce tag"))
+	}
+}
+
+@NoGC
+@Inline
+fun EncodeStp(s: StpMode) -> U8 {
+	match s {
+		.None => 0u8
+		.CancelNewest => 1u8
+		.CancelOldest => 2u8
+		.CancelBoth => 3u8
+	}
+}
+
+@Inline
+fun DecodeStp(b: U8) -> StpMode ! BookError {
+	if b == 0u8 {
+		.Ok(.None)
+	} else if b == 1u8 {
+		.Ok(.CancelNewest)
+	} else if b == 2u8 {
+		.Ok(.CancelOldest)
+	} else if b == 3u8 {
+		.Ok(.CancelBoth)
+	} else {
+		.Err(BookError.New(.InvalidFormat, "orderbook codec: invalid StpMode tag"))
+	}
+}
+
+@NoGC
+@Inline
+fun EncodeStatus(s: OrderStatus) -> U8 {
+	match s {
+		.New => 1u8
+		.PartiallyFilled => 2u8
+		.Filled => 3u8
+		.Cancelled => 4u8
+		.Rejected => 5u8
+	}
+}
+
+@Inline
+fun DecodeStatus(b: U8) -> OrderStatus ! BookError {
+	if b == 1u8 {
+		.Ok(.New)
+	} else if b == 2u8 {
+		.Ok(.PartiallyFilled)
+	} else if b == 3u8 {
+		.Ok(.Filled)
+	} else if b == 4u8 {
+		.Ok(.Cancelled)
+	} else if b == 5u8 {
+		.Ok(.Rejected)
+	} else {
+		.Err(BookError.New(.InvalidFormat, "orderbook codec: invalid OrderStatus tag"))
+	}
+}
+
+@NoGC
+@Inline
+fun EncodeCancelReason(r: CancelReason) -> U8 {
+	match r {
+		.UserRequested => 1u8
+		.IocRemainder => 2u8
+		.MarketUnfilled => 3u8
+		.StpCancelNewest => 4u8
+		.StpCancelOldest => 5u8
+		.StpCancelBoth => 6u8
+	}
+}
+
+@Inline
+fun DecodeCancelReason(b: U8) -> CancelReason ! BookError {
+	if b == 1u8 {
+		.Ok(.UserRequested)
+	} else if b == 2u8 {
+		.Ok(.IocRemainder)
+	} else if b == 3u8 {
+		.Ok(.MarketUnfilled)
+	} else if b == 4u8 {
+		.Ok(.StpCancelNewest)
+	} else if b == 5u8 {
+		.Ok(.StpCancelOldest)
+	} else if b == 6u8 {
+		.Ok(.StpCancelBoth)
+	} else {
+		.Err(BookError.New(.InvalidFormat, "orderbook codec: invalid CancelReason tag"))
+	}
+}
+
+@NoGC
+@Inline
+fun EncodeRejectReason(r: RejectReason) -> U8 {
+	match r {
+		.PostOnlyWouldCross => 1u8
+		.FokInsufficientLiquidity => 2u8
+		.SelfTradePrevented => 3u8
+		.MarketNoLiquidity => 4u8
+	}
+}
+
+@Inline
+fun DecodeRejectReason(b: U8) -> RejectReason ! BookError {
+	if b == 1u8 {
+		.Ok(.PostOnlyWouldCross)
+	} else if b == 2u8 {
+		.Ok(.FokInsufficientLiquidity)
+	} else if b == 3u8 {
+		.Ok(.SelfTradePrevented)
+	} else if b == 4u8 {
+		.Ok(.MarketNoLiquidity)
+	} else {
+		.Err(BookError.New(.InvalidFormat, "orderbook codec: invalid RejectReason tag"))
+	}
+}
+
+@Inline
+fun DecodeBoolByte(b: U8) -> Bool ! BookError {
+	if b == 0u8 {
+		.Ok(false)
+	} else if b == 1u8 {
+		.Ok(true)
+	} else {
+		.Err(BookError.New(.InvalidFormat, "orderbook codec: invalid boolean byte"))
+	}
+}

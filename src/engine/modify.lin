@@ -1,0 +1,219 @@
+//! Resting order cancellation (`OrderBook.Cancel`) and exchange-compliant
+//! modification (`OrderBook.Modify`) with O(1) lookup and priority rules.
+
+import orderbook.types {
+	BookError
+	BookEvent
+	CancelResult
+	ModifyResult
+	Order
+	OrderStatus
+	Trade
+}
+
+def OrderBook {
+	/// Cancels a resting order by ID in O(1) time with zero price-level hash lookups.
+	pub fun Cancel(var self, orderId: U64, timestampNs: I64) -> CancelResult ! BookError {
+		let idx = match self.orderIndex.Get(orderId) {
+			.Some(i) => i
+			.None => return .Err(BookError.New(.OrderNotFound, "order not found for cancel"))
+		}
+		let order = self.nodes[idx].order
+		let rem = order.RemainingQty()
+		try self.RemoveNodeByIndex(idx)
+		let ev = BookEvent.Cancelled{
+			seq: self.AllocSeq()
+			orderId: order.id
+			accountId: order.accountId
+			side: order.side
+			priceTicks: order.priceTicks
+			remainingQty: rem
+			reason: .UserRequested
+			timestampNs: timestampNs
+		}
+		if self.recordEvents {
+			self.eventLog.Push(ev)
+		}
+		.Ok(CancelResult{ orderId: order.id; cancelledQty: rem; event: ev })
+	}
+
+	/// Modifies a resting order's price and/or total quantity (`newQty > filledQty`).
+	///
+	/// Exchange priority rules:
+	/// - Pure quantity decrease at the same price (`newPriceTicks == oldPrice && newQty <= oldQty`):
+	///   preserves exact FIFO queue position and `order.seq`.
+	/// - Price change (`newPriceTicks != oldPrice`) or quantity increase (`newQty > oldQty`):
+	///   loses FIFO priority (receives a new `order.seq`, moves to tail of level, and matches
+	///   aggressively if `newPriceTicks` crosses the opposing side).
+	pub fun Modify(
+		var self,
+		orderId: U64,
+		newPriceTicks: I64,
+		newQty: I64,
+		timestampNs: I64,
+	) -> ModifyResult ! BookError {
+		if newPriceTicks <= 0 {
+			return .Err(BookError.New(.InvalidPrice, "modify priceTicks must be positive"))
+		}
+		if newQty <= 0 {
+			return .Err(BookError.New(.InvalidQty, "modify qty must be positive"))
+		}
+		let idx = match self.orderIndex.Get(orderId) {
+			.Some(i) => i
+			.None => return .Err(BookError.New(.OrderNotFound, "order not found for modify"))
+		}
+		let oldOrder = self.nodes[idx].order
+		if newQty <= oldOrder.filledQty {
+			return .Err(BookError.New(.InvalidModify, "modify newQty must exceed filledQty; use Cancel instead"))
+		}
+
+		let trades: List[Trade] = []
+		let events = List[BookEvent].WithCapacity(1)
+		let oldPrice = oldOrder.priceTicks
+		let oldQty = oldOrder.qty
+
+		// Case 1: Pure quantity decrease (or identical qty) at identical price -> preserve FIFO priority!
+		if newPriceTicks == oldPrice && newQty <= oldQty {
+			let qtyReduction = oldQty - newQty
+			if qtyReduction > 0 {
+				let lvlIdx = self.nodes[idx].levelIdx
+				self.nodes[idx].order.qty = newQty
+				try self.AdjustLevelTotalQtyByIdx(oldOrder.side, lvlIdx, -qtyReduction)
+			}
+			let modEv = BookEvent.Modified{
+				seq: self.AllocSeq()
+				orderId: oldOrder.id
+				oldPriceTicks: oldPrice
+				newPriceTicks: newPriceTicks
+				oldQty: oldQty
+				newQty: newQty
+				priorityPreserved: true
+				newOrderSeq: oldOrder.seq
+				timestampNs: timestampNs
+			}
+			self.EmitEvent(events, modEv)
+			return .Ok(ModifyResult{
+				orderId: oldOrder.id
+				status: oldOrder.status
+				priorityPreserved: true
+				filledQty: oldOrder.filledQty
+				remainingQty: newQty - oldOrder.filledQty
+				trades: trades
+				events: events
+			})
+		}
+
+		// Case 2: Quantity increase or price change -> lose FIFO priority!
+		let newRemaining = newQty - oldOrder.filledQty
+		let wouldCross = self.WouldCross(oldOrder.side, .Limit, newPriceTicks)
+		if !wouldCross {
+			if newPriceTicks == oldPrice {
+				let delta = newQty - oldQty
+				try self.CheckLevelQtyAddByIdx(oldOrder.side, self.nodes[idx].levelIdx, delta)
+			} else {
+				try self.CheckLevelQtyAdd(oldOrder.side, newPriceTicks, newRemaining)
+			}
+		}
+
+		// Remove from old level first.
+		try self.RemoveNodeByIndex(idx)
+		let newOrderSeq = self.AllocOrderSeq()
+		let modEv = BookEvent.Modified{
+			seq: self.AllocSeq()
+			orderId: oldOrder.id
+			oldPriceTicks: oldPrice
+			newPriceTicks: newPriceTicks
+			oldQty: oldQty
+			newQty: newQty
+			priorityPreserved: false
+			newOrderSeq: newOrderSeq
+			timestampNs: timestampNs
+		}
+		self.EmitEvent(events, modEv)
+
+		var outcome = MatchOutcome{
+			filledQty: 0
+			remainingQty: newRemaining
+			cancelledByStp: false
+			stpReason: .StpCancelNewest
+		}
+		if wouldCross {
+			outcome = try self.MatchAgainstOpposing(
+				oldOrder.id,
+				oldOrder.accountId,
+				oldOrder.side,
+				.Limit,
+				newPriceTicks,
+				newRemaining,
+				oldOrder.stp,
+				timestampNs,
+				trades,
+				events,
+			)
+		}
+
+		let totalFilled = oldOrder.filledQty + outcome.filledQty
+		if outcome.cancelledByStp {
+			let cEv = BookEvent.Cancelled{
+				seq: self.AllocSeq()
+				orderId: oldOrder.id
+				accountId: oldOrder.accountId
+				side: oldOrder.side
+				priceTicks: newPriceTicks
+				remainingQty: outcome.remainingQty
+				reason: outcome.stpReason
+				timestampNs: timestampNs
+			}
+			self.EmitEvent(events, cEv)
+			return .Ok(ModifyResult{
+				orderId: oldOrder.id
+				status: .Cancelled
+				priorityPreserved: false
+				filledQty: totalFilled
+				remainingQty: 0
+				trades: trades
+				events: events
+			})
+		}
+
+		if outcome.remainingQty == 0 {
+			return .Ok(ModifyResult{
+				orderId: oldOrder.id
+				status: .Filled
+				priorityPreserved: false
+				filledQty: totalFilled
+				remainingQty: 0
+				trades: trades
+				events: events
+			})
+		}
+
+		let status = if totalFilled > 0 {
+			OrderStatus.PartiallyFilled
+		} else {
+			OrderStatus.New
+		}
+		let moved = Order{
+			id: oldOrder.id
+			accountId: oldOrder.accountId
+			side: oldOrder.side
+			priceTicks: newPriceTicks
+			qty: newQty
+			filledQty: totalFilled
+			seq: newOrderSeq
+			timestampNs: timestampNs
+			stp: oldOrder.stp
+			status: status
+		}
+		try self.InsertRestingOrder(moved)
+		.Ok(ModifyResult{
+			orderId: moved.id
+			status: status
+			priorityPreserved: false
+			filledQty: totalFilled
+			remainingQty: outcome.remainingQty
+			trades: trades
+			events: events
+		})
+	}
+}

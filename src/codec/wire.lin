@@ -1,0 +1,200 @@
+//! Binary wire constants, little-endian buffer primitives, table-driven CRC32-IEEE
+//! checksum, cursor reader, and frame envelope helpers for `orderbook.codec`.
+
+import orderbook.types { BookError }
+
+const MAGIC_0: U8 = b'O'
+const MAGIC_1: U8 = b'B'
+const MAGIC_2: U8 = b'K'
+const MAGIC_3: U8 = b'1'
+const FORMAT_VERSION: U8 = 1u8
+
+const PAYLOAD_SNAPSHOT: U8 = 1u8
+const PAYLOAD_EVENT: U8 = 2u8
+const PAYLOAD_EVENT_LOG: U8 = 3u8
+
+const EV_ACCEPTED: U8 = 1u8
+const EV_TRADE: U8 = 2u8
+const EV_CANCELLED: U8 = 3u8
+const EV_MODIFIED: U8 = 4u8
+const EV_REJECTED: U8 = 5u8
+
+const ORDER_ENCODED_BYTES: I64 = 59
+const MIN_EVENT_ENCODED_BYTES: I64 = 26
+
+/// Compile-time IEEE 802.3 CRC32 lookup table (reflected polynomial `0xEDB88320`).
+const CRC32_TABLE: Array[U32, 256] = [
+	0u32, 1996959894u32, 3993919788u32, 2567524794u32, 124634137u32, 1886057615u32, 3915621685u32,
+	2657392035u32, 249268274u32, 2044508324u32, 3772115230u32, 2547177864u32, 162941995u32,
+	2125561021u32, 3887607047u32, 2428444049u32, 498536548u32, 1789927666u32, 4089016648u32,
+	2227061214u32, 450548861u32, 1843258603u32, 4107580753u32, 2211677639u32, 325883990u32,
+	1684777152u32, 4251122042u32, 2321926636u32, 335633487u32, 1661365465u32, 4195302755u32,
+	2366115317u32, 997073096u32, 1281953886u32, 3579855332u32, 2724688242u32, 1006888145u32,
+	1258607687u32, 3524101629u32, 2768942443u32, 901097722u32, 1119000684u32, 3686517206u32,
+	2898065728u32, 853044451u32, 1172266101u32, 3705015759u32, 2882616665u32, 651767980u32,
+	1373503546u32, 3369554304u32, 3218104598u32, 565507253u32, 1454621731u32, 3485111705u32,
+	3099436303u32, 671266974u32, 1594198024u32, 3322730930u32, 2970347812u32, 795835527u32,
+	1483230225u32, 3244367275u32, 3060149565u32, 1994146192u32, 31158534u32, 2563907772u32,
+	4023717930u32, 1907459465u32, 112637215u32, 2680153253u32, 3904427059u32, 2013776290u32,
+	251722036u32, 2517215374u32, 3775830040u32, 2137656763u32, 141376813u32, 2439277719u32,
+	3865271297u32, 1802195444u32, 476864866u32, 2238001368u32, 4066508878u32, 1812370925u32,
+	453092731u32, 2181625025u32, 4111451223u32, 1706088902u32, 314042704u32, 2344532202u32,
+	4240017532u32, 1658658271u32, 366619977u32, 2362670323u32, 4224994405u32, 1303535960u32,
+	984961486u32, 2747007092u32, 3569037538u32, 1256170817u32, 1037604311u32, 2765210733u32,
+	3554079995u32, 1131014506u32, 879679996u32, 2909243462u32, 3663771856u32, 1141124467u32,
+	855842277u32, 2852801631u32, 3708648649u32, 1342533948u32, 654459306u32, 3188396048u32,
+	3373015174u32, 1466479909u32, 544179635u32, 3110523913u32, 3462522015u32, 1591671054u32,
+	702138776u32, 2966460450u32, 3352799412u32, 1504918807u32, 783551873u32, 3082640443u32,
+	3233442989u32, 3988292384u32, 2596254646u32, 62317068u32, 1957810842u32, 3939845945u32,
+	2647816111u32, 81470997u32, 1943803523u32, 3814918930u32, 2489596804u32, 225274430u32,
+	2053790376u32, 3826175755u32, 2466906013u32, 167816743u32, 2097651377u32, 4027552580u32,
+	2265490386u32, 503444072u32, 1762050814u32, 4150417245u32, 2154129355u32, 426522225u32,
+	1852507879u32, 4275313526u32, 2312317920u32, 282753626u32, 1742555852u32, 4189708143u32,
+	2394877945u32, 397917763u32, 1622183637u32, 3604390888u32, 2714866558u32, 953729732u32,
+	1340076626u32, 3518719985u32, 2797360999u32, 1068828381u32, 1219638859u32, 3624741850u32,
+	2936675148u32, 906185462u32, 1090812512u32, 3747672003u32, 2825379669u32, 829329135u32,
+	1181335161u32, 3412177804u32, 3160834842u32, 628085408u32, 1382605366u32, 3423369109u32,
+	3138078467u32, 570562233u32, 1426400815u32, 3317316542u32, 2998733608u32, 733239954u32,
+	1555261956u32, 3268935591u32, 3050360625u32, 752459403u32, 1541320221u32, 2607071920u32,
+	3965973030u32, 1969922972u32, 40735498u32, 2617837225u32, 3943577151u32, 1913087877u32,
+	83908371u32, 2512341634u32, 3803740692u32, 2075208622u32, 213261112u32, 2463272603u32,
+	3855990285u32, 2094854071u32, 198958881u32, 2262029012u32, 4057260610u32, 1759359992u32,
+	534414190u32, 2176718541u32, 4139329115u32, 1873836001u32, 414664567u32, 2282248934u32,
+	4279200368u32, 1711684554u32, 285281116u32, 2405801727u32, 4167216745u32, 1634467795u32,
+	376229701u32, 2685067896u32, 3608007406u32, 1308918612u32, 956543938u32, 2808555105u32,
+	3495958263u32, 1231636301u32, 1047427035u32, 2932959818u32, 3654703836u32, 1088359270u32,
+	936918000u32, 2847714899u32, 3736837829u32, 1202900863u32, 817233897u32, 3183342108u32,
+	3401237130u32, 1404277552u32, 615818150u32, 3134207493u32, 3453421203u32, 1423857449u32,
+	601450431u32, 3009837614u32, 3294710456u32, 1567103746u32, 711928724u32, 3020668471u32,
+	3272380065u32, 1510334235u32, 755167117u32,
+]
+
+// --- Little-endian primitives ---
+
+@NoGC
+@Inline
+fun PutU32LeBuf(var dst: Array[U8, 72], off: I64, v: U32) {
+	dst[off] = v as U8
+	dst[off + 1] = (v >> 8u32) as U8
+	dst[off + 2] = (v >> 16u32) as U8
+	dst[off + 3] = (v >> 24u32) as U8
+}
+
+@NoGC
+@Inline
+fun PutU64LeBuf(var dst: Array[U8, 72], off: I64, v: U64) {
+	dst[off] = v as U8
+	dst[off + 1] = (v >> 8u64) as U8
+	dst[off + 2] = (v >> 16u64) as U8
+	dst[off + 3] = (v >> 24u64) as U8
+	dst[off + 4] = (v >> 32u64) as U8
+	dst[off + 5] = (v >> 40u64) as U8
+	dst[off + 6] = (v >> 48u64) as U8
+	dst[off + 7] = (v >> 56u64) as U8
+}
+
+@NoGC
+@Inline
+fun ReadU32LeAt(buf: Slice[U8], p: I64) -> U32 {
+	(buf[p] as U32) | ((buf[p + 1] as U32) << 8u32) | ((buf[p + 2] as U32) << 16u32) | ((buf[p + 3] as U32) << 24u32)
+}
+
+@NoGC
+@Inline
+fun ReadU64LeAt(buf: Slice[U8], p: I64) -> U64 {
+	let lo = (buf[p] as U64) | ((buf[p + 1] as U64) << 8u64) | ((buf[p + 2] as U64) << 16u64) |
+		((buf[p + 3] as U64) << 24u64)
+	let hi = ((buf[p + 4] as U64) << 32u64) | ((buf[p + 5] as U64) << 40u64) |
+		((buf[p + 6] as U64) << 48u64) | ((buf[p + 7] as U64) << 56u64)
+	lo | hi
+}
+
+@NoGC
+fun Crc32IeeeSlice(data: Slice[U8], endLen: I64) -> U32 {
+	var crc: U32 = 4294967295u32
+	var i: I64 = 0
+	for i + 3 < endLen {
+		crc = CRC32_TABLE[((crc ^ (data[i] as U32)) & 255u32) as I64] ^ (crc >> 8u32)
+		crc = CRC32_TABLE[((crc ^ (data[i + 1] as U32)) & 255u32) as I64] ^ (crc >> 8u32)
+		crc = CRC32_TABLE[((crc ^ (data[i + 2] as U32)) & 255u32) as I64] ^ (crc >> 8u32)
+		crc = CRC32_TABLE[((crc ^ (data[i + 3] as U32)) & 255u32) as I64] ^ (crc >> 8u32)
+		i += 4
+	}
+	for i < endLen {
+		crc = CRC32_TABLE[((crc ^ (data[i] as U32)) & 255u32) as I64] ^ (crc >> 8u32)
+		i += 1
+	}
+	crc ^ 4294967295u32
+}
+
+struct Cursor {
+	buf: Slice[U8]
+	pos: I64
+	limit: I64
+}
+
+def Cursor {
+	@Inline
+	fun ReadU64LE(var self) -> U64 ! BookError {
+		if self.limit - self.pos < 8 {
+			return .Err(BookError.New(.UnexpectedEof, "orderbook codec: unexpected EOF reading U64"))
+		}
+		let v = ReadU64LeAt(self.buf, self.pos)
+		self.pos += 8
+		.Ok(v)
+	}
+
+	@Inline
+	fun ReadI128LE(var self) -> I128 ! BookError {
+		if self.limit - self.pos < 16 {
+			return .Err(BookError.New(.UnexpectedEof, "orderbook codec: unexpected EOF reading I128"))
+		}
+		let lo = ReadU64LeAt(self.buf, self.pos)
+		let hi = ReadU64LeAt(self.buf, self.pos + 8) as I64
+		self.pos += 16
+		.Ok(I128.FromParts(lo, hi))
+	}
+}
+
+// --- Frame envelope helpers ---
+
+@Inline
+fun FinalizeFrame(out: List[U8]) {
+	let crc = Crc32IeeeSlice(out.AsSlice(), out.Len())
+	var tail = Array[U8, 72].Zero()
+	PutU32LeBuf(var tail, 0, crc)
+	out.AppendSlice(tail.AsSlice()[0..4])
+}
+
+fun OpenFrame(buf: List[U8], expectedTag: U8) -> Cursor ! BookError {
+	let data = buf.AsSlice()
+	let totalLen = data.Len()
+	// Minimum frame size: 6-byte header + 4-byte CRC32 trailer.
+	if totalLen < 10 {
+		return .Err(BookError.New(.UnexpectedEof, "orderbook codec: truncated frame header/trailer"))
+	}
+	if data[0] != MAGIC_0 || data[1] != MAGIC_1 || data[2] != MAGIC_2 || data[3] != MAGIC_3 {
+		return .Err(BookError.New(.InvalidFormat, "orderbook codec: bad magic bytes"))
+	}
+	if data[4] != FORMAT_VERSION {
+		return .Err(BookError.New(.InvalidFormat, "orderbook codec: unsupported format version"))
+	}
+	if data[5] != expectedTag {
+		return .Err(BookError.New(.InvalidFormat, "orderbook codec: unexpected payload tag"))
+	}
+	let payloadEnd = totalLen - 4
+	let expectedCrc = ReadU32LeAt(data, payloadEnd)
+	let actualCrc = Crc32IeeeSlice(data, payloadEnd)
+	if actualCrc != expectedCrc {
+		return .Err(BookError.New(.CorruptChecksum, "orderbook codec: CRC32 checksum mismatch"))
+	}
+	.Ok(Cursor{ buf: data; pos: 6; limit: payloadEnd })
+}
+
+@Inline
+fun FinishFrame(cur: Cursor) -> Unit ! BookError {
+	if cur.pos != cur.limit {
+		return .Err(BookError.New(.TrailingBytes, "orderbook codec: trailing bytes in frame payload"))
+	}
+	.Ok(.())
+}

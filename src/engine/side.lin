@@ -1,0 +1,182 @@
+//! Per-side dense `PriceLevel` arena, intrusive `OrderNode` storage types,
+//! and matching helper enums/outcomes for `orderbook.engine`.
+
+import orderbook.types { CancelReason; Order }
+
+struct OrderNode {
+	order: Order
+	active: Bool
+	levelIdx: I64
+	prev: I64
+	next: I64
+}
+
+struct PriceLevel {
+	priceTicks: I64
+	head: I64
+	tail: I64
+	totalQty: I64
+	orderCount: I64
+	active: Bool
+}
+
+struct BookSide {
+	isBid: Bool
+	levels: List[PriceLevel]
+	freeLevels: List[I64]
+	priceIndex: Map[I64, I64]
+	/// Bids stored strictly ascending (highest/best bid at back).
+	/// Asks stored strictly descending (lowest/best ask at back).
+	sortedPrices: List[I64]
+	/// Parallel array mapping `sortedPrices[i]` directly to its slot index in `levels`.
+	sortedLevelIds: List[I64]
+}
+
+@Inline
+fun PriceBefore(isBid: Bool, a: I64, b: I64) -> Bool {
+	if isBid { a < b } else { a > b }
+}
+
+def BookSide {
+	fun New(isBid: Bool) -> BookSide {
+		BookSide{
+			isBid: isBid
+			levels: List[PriceLevel].New()
+			freeLevels: List[I64].New()
+			priceIndex: Map[I64, I64].New()
+			sortedPrices: List[I64].New()
+			sortedLevelIds: List[I64].New()
+		}
+	}
+
+	@Inline
+	fun IsEmpty(self) -> Bool {
+		self.sortedPrices.IsEmpty()
+	}
+
+	@Inline
+	fun LevelCount(self) -> I64 {
+		self.sortedPrices.Len()
+	}
+
+	@Inline
+	fun BestPrice(self) -> ?I64 {
+		let n = self.sortedPrices.Len()
+		if n == 0 {
+			return .None
+		}
+		.Some(self.sortedPrices[n - 1])
+	}
+
+	fun AllocLevel(var self, lvl: PriceLevel) -> I64 {
+		match self.freeLevels.Pop() {
+			.Some(idx) => {
+				self.levels[idx] = lvl
+				idx
+			}
+			.None => {
+				let idx = self.levels.Len()
+				self.levels.Push(lvl)
+				idx
+			}
+		}
+	}
+
+	@Inline
+	fun FreeLevel(var self, lvlIdx: I64) {
+		self.levels[lvlIdx].active = false
+		self.levels[lvlIdx].head = -1
+		self.levels[lvlIdx].tail = -1
+		self.levels[lvlIdx].totalQty = 0
+		self.levels[lvlIdx].orderCount = 0
+		self.freeLevels.Push(lvlIdx)
+	}
+
+	fun FindPriceIndex(self, price: I64) -> I64 {
+		var lo: I64 = 0
+		var hi = self.sortedPrices.Len()
+		for lo < hi {
+			let mid = lo + (hi - lo) / 2
+			let cur = self.sortedPrices[mid]
+			if cur == price {
+				return mid
+			}
+			if PriceBefore(self.isBid, cur, price) {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		-1
+	}
+
+	fun InsertPriceLevel(var self, price: I64, levelIdx: I64) {
+		let n = self.sortedPrices.Len()
+		if n == 0 || PriceBefore(self.isBid, self.sortedPrices[n - 1], price) {
+			self.sortedPrices.Push(price)
+			self.sortedLevelIds.Push(levelIdx)
+			return
+		}
+		var lo: I64 = 0
+		var hi = n
+		for lo < hi {
+			let mid = lo + (hi - lo) / 2
+			if PriceBefore(self.isBid, self.sortedPrices[mid], price) {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < n && self.sortedPrices[lo] == price {
+			self.sortedLevelIds[lo] = levelIdx
+			return
+		}
+		self.sortedPrices.Push(0)
+		self.sortedLevelIds.Push(0)
+		var i = n
+		for i > lo {
+			self.sortedPrices[i] = self.sortedPrices[i - 1]
+			self.sortedLevelIds[i] = self.sortedLevelIds[i - 1]
+			i -= 1
+		}
+		self.sortedPrices[lo] = price
+		self.sortedLevelIds[lo] = levelIdx
+	}
+
+	fun RemovePrice(var self, price: I64) {
+		let n = self.sortedPrices.Len()
+		if n == 0 {
+			return
+		}
+		if self.sortedPrices[n - 1] == price {
+			_ = self.sortedPrices.Pop()
+			_ = self.sortedLevelIds.Pop()
+			return
+		}
+		let idx = self.FindPriceIndex(price)
+		if idx < 0 {
+			return
+		}
+		var i = idx
+		for i + 1 < n {
+			self.sortedPrices[i] = self.sortedPrices[i + 1]
+			self.sortedLevelIds[i] = self.sortedLevelIds[i + 1]
+			i += 1
+		}
+		_ = self.sortedPrices.Pop()
+		_ = self.sortedLevelIds.Pop()
+	}
+}
+
+enum FokCheck {
+	Fillable
+	InsufficientLiquidity
+	StpBlocked
+}
+
+struct MatchOutcome {
+	filledQty: I64
+	remainingQty: I64
+	cancelledByStp: Bool
+	stpReason: CancelReason
+}

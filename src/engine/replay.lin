@@ -1,0 +1,370 @@
+//! Deterministic snapshot capture (`CreateSnapshot`), state-machine event replay
+//! (`ApplyEvent`, `ReplayEvents`), and exhaustive structural invariant verification
+//! (`VerifyInvariants`) for `OrderBook`.
+
+import orderbook.types {
+	BookError
+	BookEvent
+	BookSnapshot
+	CheckedAddI128
+	CheckedAddI64
+	Order
+	Side
+}
+
+def OrderBook {
+	/// Creates a complete deterministic L3 snapshot of the current book state
+	/// (bids in price-descending FIFO order, asks in price-ascending FIFO order).
+	pub fun CreateSnapshot(self) -> BookSnapshot {
+		let bidsOut: List[Order] = []
+		var bi = self.bids.sortedLevelIds.Len() - 1
+		for bi >= 0 {
+			let lvlIdx = self.bids.sortedLevelIds[bi]
+			var cur = self.bids.levels[lvlIdx].head
+			for cur >= 0 {
+				bidsOut.Push(self.nodes[cur].order)
+				cur = self.nodes[cur].next
+			}
+			bi -= 1
+		}
+
+		let asksOut: List[Order] = []
+		var ai = self.asks.sortedLevelIds.Len() - 1
+		for ai >= 0 {
+			let lvlIdx = self.asks.sortedLevelIds[ai]
+			var cur = self.asks.levels[lvlIdx].head
+			for cur >= 0 {
+				asksOut.Push(self.nodes[cur].order)
+				cur = self.nodes[cur].next
+			}
+			ai -= 1
+		}
+
+		BookSnapshot{
+			nextSeq: self.nextSeq
+			nextOrderSeq: self.nextOrderSeq
+			totalVolume: self.totalVolume
+			totalTradeCount: self.totalTradeCount
+			bids: bidsOut
+			asks: asksOut
+		}
+	}
+
+	/// Applies a single deterministic `BookEvent` during state-machine replay.
+	///
+	/// Events with `ev.Seq() < self.nextSeq` are rejected with `ReplayMismatch` to guarantee
+	/// strictly monotonic replay sequencing.
+	pub fun ApplyEvent(var self, ev: BookEvent) -> Unit ! BookError {
+		let seq = ev.Seq()
+		if seq == 0u64 || seq < self.nextSeq {
+			return .Err(BookError.New(.ReplayMismatch, "event sequence number out of order"))
+		}
+		self.nextSeq = seq + 1u64
+
+		match ev {
+			.Accepted{ seq: _; orderSeq; orderId; accountId; side; orderType; tif; stp; priceTicks; qty; timestampNs } => {
+				if orderId == 0u64 {
+					return .Err(BookError.New(.ReplayMismatch, "accepted event has zero orderId"))
+				}
+				if qty <= 0 {
+					return .Err(BookError.New(.ReplayMismatch, "accepted event has non-positive qty"))
+				}
+				if orderSeq >= self.nextOrderSeq {
+					self.nextOrderSeq = orderSeq + 1u64
+				}
+				let canRest = match orderType {
+					.Limit => match tif {
+						.GTC => true
+						.PostOnly => true
+						_ => false
+					}
+					.Market => false
+				}
+				if canRest {
+					if priceTicks <= 0 {
+						return .Err(BookError.New(.ReplayMismatch, "resting limit event has non-positive priceTicks"))
+					}
+					if self.orderIndex.Has(orderId) {
+						return .Err(BookError.New(.ReplayMismatch, "duplicate orderId during replay"))
+					}
+					let o = Order{
+						id: orderId
+						accountId: accountId
+						side: side
+						priceTicks: priceTicks
+						qty: qty
+						filledQty: 0
+						seq: orderSeq
+						timestampNs: timestampNs
+						stp: stp
+						status: .New
+					}
+					try self.InsertRestingOrder(o)
+				}
+			}
+			.Trade{ seq: _; makerOrderId; takerOrderId; makerAccountId: _; takerAccountId: _; takerSide: _; priceTicks: _; qty; timestampNs: _ } => {
+				if qty <= 0 {
+					return .Err(BookError.New(.ReplayMismatch, "trade event has non-positive qty"))
+				}
+				try self.ReplayApplyFill(makerOrderId, qty, true)
+				try self.ReplayApplyFill(takerOrderId, qty, false)
+				self.totalVolume = try CheckedAddI128(self.totalVolume, qty as I128)
+				self.totalTradeCount += 1u64
+			}
+			.Cancelled{ seq: _; orderId; accountId: _; side: _; priceTicks: _; remainingQty: _; reason: _; timestampNs: _ } => {
+				match self.orderIndex.Get(orderId) {
+					.Some(idx) => {
+						try self.RemoveNodeByIndex(idx)
+					}
+					.None => {
+						// Non-resting IOC/Market/STP taker cancel: order was never placed on a resting level.
+					}
+				}
+			}
+			.Modified{ seq: _; orderId; oldPriceTicks: _; newPriceTicks; oldQty; newQty; priorityPreserved; newOrderSeq; timestampNs } => {
+				if newPriceTicks <= 0 || newQty <= 0 {
+					return .Err(BookError.New(.ReplayMismatch, "modified event has invalid price/qty"))
+				}
+				let idx = match self.orderIndex.Get(orderId) {
+					.Some(i) => i
+					.None => return .Err(BookError.New(.ReplayMismatch, "modified event references unknown orderId"))
+				}
+				if newOrderSeq >= self.nextOrderSeq {
+					self.nextOrderSeq = newOrderSeq + 1u64
+				}
+				if priorityPreserved {
+					let delta = oldQty - newQty
+					if newQty <= self.nodes[idx].order.filledQty {
+						return .Err(BookError.New(.ReplayMismatch, "modified newQty <= filledQty"))
+					}
+					let side = self.nodes[idx].order.side
+					let lvlIdx = self.nodes[idx].levelIdx
+					self.nodes[idx].order.qty = newQty
+					if delta != 0 {
+						try self.AdjustLevelTotalQtyByIdx(side, lvlIdx, -delta)
+					}
+				} else {
+					let oldOrder = self.nodes[idx].order
+					if newQty <= oldOrder.filledQty {
+						return .Err(BookError.New(.ReplayMismatch, "modified newQty <= filledQty"))
+					}
+					try self.RemoveNodeByIndex(idx)
+					let moved = Order{
+						id: oldOrder.id
+						accountId: oldOrder.accountId
+						side: oldOrder.side
+						priceTicks: newPriceTicks
+						qty: newQty
+						filledQty: oldOrder.filledQty
+						seq: newOrderSeq
+						timestampNs: timestampNs
+						stp: oldOrder.stp
+						status: oldOrder.status
+					}
+					try self.InsertRestingOrder(moved)
+				}
+			}
+			.Rejected{ seq: _; orderId: _; reason: _; timestampNs: _ } => {}
+		}
+
+		if self.recordEvents {
+			self.eventLog.Push(ev)
+		}
+		.Ok(.())
+	}
+
+	/// Replays a strictly monotonic list of events in order, automatically skipping prefix
+	/// events whose `seq < initial nextSeq` (checkpoint resume), rejecting out-of-order or
+	/// duplicate sequence numbers with `ReplayMismatch`, and verifying all book invariants.
+	pub fun ReplayEvents(var self, events: List[BookEvent]) -> I64 ! BookError {
+		let startSeq = self.nextSeq
+		var prevSeenSeq: U64 = 0u64
+		var applied: I64 = 0
+		var i: I64 = 0
+		for i < events.Len() {
+			let ev = events[i]
+			let s = ev.Seq()
+			if s == 0u64 || s <= prevSeenSeq {
+				return .Err(BookError.New(.ReplayMismatch, "event log is not strictly monotonic"))
+			}
+			prevSeenSeq = s
+			if s >= startSeq {
+				try self.ApplyEvent(ev)
+				applied += 1
+			}
+			i += 1
+		}
+		try self.VerifyInvariants()
+		.Ok(applied)
+	}
+
+	/// Exhaustively verifies all internal structural, price-ordering, FIFO-priority,
+	/// quantity-aggregation, and uncrossed-spread invariants of the book.
+	pub fun VerifyInvariants(self) -> Unit ! BookError {
+		var countedOrders: I64 = 0
+		countedOrders += try self.VerifySideInvariants(true)
+		countedOrders += try self.VerifySideInvariants(false)
+
+		if countedOrders != self.orderIndex.Len() {
+			return .Err(BookError.New(.InvariantViolation, "orderIndex length does not match sum of level orders"))
+		}
+
+		// Verify uncrossed spread whenever both sides have resting orders.
+		match self.BestBid() {
+			.Some(bid) => match self.BestAsk() {
+				.Some(ask) => {
+					if bid >= ask {
+						return .Err(BookError.New(.InvariantViolation, "book is crossed: bestBid >= bestAsk"))
+					}
+				}
+				.None => {}
+			}
+			.None => {}
+		}
+
+		// Verify every indexed node is active and points to a valid order.
+		let keys = self.orderIndex.Keys()
+		var i: I64 = 0
+		for i < keys.Len() {
+			let oid = keys[i]
+			match self.orderIndex.Get(oid) {
+				.Some(idx) => {
+					if idx < 0 || idx >= self.nodes.Len() {
+						return .Err(BookError.New(.InvariantViolation, "orderIndex points out of bounds"))
+					}
+					let node = self.nodes[idx]
+					if !node.active || node.order.id != oid {
+						return .Err(BookError.New(.InvariantViolation, "orderIndex points to inactive or mismatched node"))
+					}
+				}
+				.None => return .Err(BookError.New(.InvariantViolation, "orderIndex key missing"))
+			}
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	fun ReplayApplyFill(var self, orderId: U64, fillQty: I64, mustExist: Bool) -> Unit ! BookError {
+		match self.orderIndex.Get(orderId) {
+			.Some(idx) => {
+				let curOrder = self.nodes[idx].order
+				let rem = curOrder.RemainingQty()
+				if fillQty > rem {
+					return .Err(BookError.New(.ReplayMismatch, "trade fillQty exceeds order remaining quantity"))
+				}
+				if fillQty == rem {
+					try self.RemoveNodeByIndex(idx)
+				} else {
+					let lvlIdx = self.nodes[idx].levelIdx
+					self.nodes[idx].order.filledQty += fillQty
+					self.nodes[idx].order.status = .PartiallyFilled
+					try self.AdjustLevelTotalQtyByIdx(curOrder.side, lvlIdx, -fillQty)
+				}
+				.Ok(.())
+			}
+			.None => {
+				if mustExist {
+					return .Err(BookError.New(.ReplayMismatch, "trade event references missing maker order"))
+				}
+				.Ok(.())
+			}
+		}
+	}
+
+	fun VerifySideInvariants(self, isBid: Bool) -> I64 ! BookError {
+		let prices = if isBid {
+			self.bids.sortedPrices
+		} else {
+			self.asks.sortedPrices
+		}
+		let levelIds = if isBid {
+			self.bids.sortedLevelIds
+		} else {
+			self.asks.sortedLevelIds
+		}
+		let priceIndex = if isBid {
+			self.bids.priceIndex
+		} else {
+			self.asks.priceIndex
+		}
+		let levels = if isBid {
+			self.bids.levels
+		} else {
+			self.asks.levels
+		}
+		if prices.Len() != levelIds.Len() || prices.Len() != priceIndex.Len() {
+			return .Err(BookError.New(.InvariantViolation, "sortedPrices length mismatches level index length"))
+		}
+
+		var totalOrders: I64 = 0
+		var i: I64 = 0
+		for i < prices.Len() {
+			let p = prices[i]
+			let lvlIdx = levelIds[i]
+			if p <= 0 {
+				return .Err(BookError.New(.InvariantViolation, "non-positive price level"))
+			}
+			if i > 0 {
+				let prevP = prices[i - 1]
+				if !PriceBefore(isBid, prevP, p) {
+					return .Err(BookError.New(.InvariantViolation, "sortedPrices ordering violated"))
+				}
+			}
+			let mappedIdx = match priceIndex.Get(p) {
+				.Some(li) => li
+				.None => return .Err(BookError.New(.InvariantViolation, "sortedPrices entry missing in priceIndex"))
+			}
+			if mappedIdx != lvlIdx || lvlIdx < 0 || lvlIdx >= levels.Len() {
+				return .Err(BookError.New(.InvariantViolation, "sortedLevelIds mismatches priceIndex"))
+			}
+			let lvl = levels[lvlIdx]
+			if !lvl.active || lvl.priceTicks != p || lvl.orderCount <= 0 || lvl.totalQty <= 0 {
+				return .Err(BookError.New(.InvariantViolation, "corrupt price level metadata"))
+			}
+			if lvl.head < 0 || lvl.tail < 0 {
+				return .Err(BookError.New(.InvariantViolation, "non-empty level has invalid head/tail"))
+			}
+
+			var cur = lvl.head
+			var prev: I64 = -1
+			var lastSeq: U64 = 0u64
+			var count: I64 = 0
+			var qtySum: I64 = 0
+			for cur >= 0 {
+				let node = self.nodes[cur]
+				if !node.active || node.levelIdx != lvlIdx {
+					return .Err(BookError.New(.InvariantViolation, "inactive or misindexed node inside active price level"))
+				}
+				if node.prev != prev {
+					return .Err(BookError.New(.InvariantViolation, "broken doubly-linked list prev pointer"))
+				}
+				let o = node.order
+				let expectedSide = if isBid { Side.Buy } else { Side.Sell }
+				if !o.side.Eq(expectedSide) || o.priceTicks != p {
+					return .Err(BookError.New(.InvariantViolation, "order side or priceTicks mismatches level"))
+				}
+				let rem = o.RemainingQty()
+				if o.qty <= 0 || o.filledQty < 0 || rem <= 0 {
+					return .Err(BookError.New(.InvariantViolation, "resting order has invalid qty/filledQty"))
+				}
+				if o.seq <= lastSeq {
+					return .Err(BookError.New(.InvariantViolation, "FIFO order sequence is not strictly ascending"))
+				}
+				lastSeq = o.seq
+				qtySum = try CheckedAddI64(qtySum, rem)
+				count += 1
+				prev = cur
+				cur = node.next
+			}
+			if prev != lvl.tail {
+				return .Err(BookError.New(.InvariantViolation, "broken doubly-linked list tail pointer"))
+			}
+			if count != lvl.orderCount || qtySum != lvl.totalQty {
+				return .Err(BookError.New(.InvariantViolation, "level orderCount or totalQty mismatch"))
+			}
+			totalOrders += count
+			i += 1
+		}
+		.Ok(totalOrders)
+	}
+}

@@ -1,0 +1,322 @@
+//! Order submission pipeline (`OrderBook.Submit`) implementing GTC, IOC, FOK,
+//! and PostOnly validation, pre-flight checks, passive fast-path resting, and
+//! aggressive matching dispatch.
+
+import orderbook.types {
+	BookError
+	BookEvent
+	CancelReason
+	CheckedAddI64
+	Order
+	OrderRequest
+	OrderStatus
+	SubmitResult
+	Trade
+}
+
+def OrderBook {
+	/// Submits a new `Limit` or `Market` order into the matching engine.
+	pub fun Submit(var self, req: OrderRequest) -> SubmitResult ! BookError {
+		if req.id == 0u64 {
+			return .Err(BookError.New(.InvalidOrderId, "order id must be non-zero"))
+		}
+		if req.qty <= 0 {
+			return .Err(BookError.New(.InvalidQty, "order quantity must be positive"))
+		}
+		if self.orderIndex.Has(req.id) {
+			return .Err(BookError.New(.DuplicateOrderId, "duplicate active order id"))
+		}
+		match req.orderType {
+			.Limit => {
+				if req.priceTicks <= 0 {
+					return .Err(BookError.New(.InvalidPrice, "limit order priceTicks must be positive"))
+				}
+			}
+			.Market => {
+				if req.priceTicks != 0 {
+					return .Err(BookError.New(.InvalidPrice, "market order priceTicks must be 0"))
+				}
+				match req.tif {
+					.GTC => return .Err(BookError.New(.InvalidTimeInForce, "market orders cannot use GTC"))
+					.PostOnly => return .Err(BookError.New(.InvalidTimeInForce, "market orders cannot use PostOnly"))
+					.IOC => {}
+					.FOK => {}
+				}
+			}
+		}
+
+		// Pre-check passive level totalQty overflow when order can rest without crossing,
+		// caching the resolved level index to avoid a duplicate priceIndex lookup on insert.
+		let canRest = match req.orderType {
+			.Limit => match req.tif {
+				.GTC => true
+				.PostOnly => true
+				_ => false
+			}
+			.Market => false
+		}
+		let wouldCross = self.WouldCross(req.side, req.orderType, req.priceTicks)
+		var knownPassiveLvlIdx: I64 = -2
+		if canRest && !wouldCross {
+			let lvlOpt = match req.side {
+				.Buy => self.bids.priceIndex.Get(req.priceTicks)
+				.Sell => self.asks.priceIndex.Get(req.priceTicks)
+			}
+			match lvlOpt {
+				.Some(lvlIdx) => {
+					let curQty = match req.side {
+						.Buy => self.bids.levels[lvlIdx].totalQty
+						.Sell => self.asks.levels[lvlIdx].totalQty
+					}
+					_ = try CheckedAddI64(curQty, req.qty)
+					knownPassiveLvlIdx = lvlIdx
+				}
+				.None => {
+					knownPassiveLvlIdx = -1
+				}
+			}
+		}
+
+		let trades: List[Trade] = []
+		let events = List[BookEvent].WithCapacity(if wouldCross { 4 } else { 1 })
+
+		// PostOnly: reject without mutation if it would cross the spread.
+		if req.tif.Eq(.PostOnly) && wouldCross {
+			let rejEv = BookEvent.Rejected{
+				seq: self.AllocSeq()
+				orderId: req.id
+				reason: .PostOnlyWouldCross
+				timestampNs: req.timestampNs
+			}
+			self.EmitEvent(events, rejEv)
+			return .Ok(SubmitResult{
+				orderId: req.id
+				status: .Rejected
+				filledQty: 0
+				remainingQty: req.qty
+				trades: trades
+				events: events
+				rejectReason: .Some(.PostOnlyWouldCross)
+			})
+		}
+
+		// Market orders against an empty opposing book: reject cleanly with MarketNoLiquidity.
+		if req.orderType.Eq(.Market) && self.OpposingIsEmpty(req.side) {
+			let rejEv = BookEvent.Rejected{
+				seq: self.AllocSeq()
+				orderId: req.id
+				reason: .MarketNoLiquidity
+				timestampNs: req.timestampNs
+			}
+			self.EmitEvent(events, rejEv)
+			return .Ok(SubmitResult{
+				orderId: req.id
+				status: .Rejected
+				filledQty: 0
+				remainingQty: req.qty
+				trades: trades
+				events: events
+				rejectReason: .Some(.MarketNoLiquidity)
+			})
+		}
+
+		// FOK pre-flight check: all-or-nothing without mutating ANY resting orders.
+		if req.tif.Eq(.FOK) {
+			match self.CheckFokFillable(req) {
+				.Fillable => {}
+				.InsufficientLiquidity => {
+					let rejEv = BookEvent.Rejected{
+						seq: self.AllocSeq()
+						orderId: req.id
+						reason: .FokInsufficientLiquidity
+						timestampNs: req.timestampNs
+					}
+					self.EmitEvent(events, rejEv)
+					return .Ok(SubmitResult{
+						orderId: req.id
+						status: .Rejected
+						filledQty: 0
+						remainingQty: req.qty
+						trades: trades
+						events: events
+						rejectReason: .Some(.FokInsufficientLiquidity)
+					})
+				}
+				.StpBlocked => {
+					let rejEv = BookEvent.Rejected{
+						seq: self.AllocSeq()
+						orderId: req.id
+						reason: .SelfTradePrevented
+						timestampNs: req.timestampNs
+					}
+					self.EmitEvent(events, rejEv)
+					return .Ok(SubmitResult{
+						orderId: req.id
+						status: .Rejected
+						filledQty: 0
+						remainingQty: req.qty
+						trades: trades
+						events: events
+						rejectReason: .Some(.SelfTradePrevented)
+					})
+				}
+			}
+		}
+
+		// Order is accepted: allocate monotonic orderSeq & emit Accepted event first.
+		let orderSeq = self.AllocOrderSeq()
+		let accEv = BookEvent.Accepted{
+			seq: self.AllocSeq()
+			orderSeq: orderSeq
+			orderId: req.id
+			accountId: req.accountId
+			side: req.side
+			orderType: req.orderType
+			tif: req.tif
+			stp: req.stp
+			priceTicks: req.priceTicks
+			qty: req.qty
+			timestampNs: req.timestampNs
+		}
+		self.EmitEvent(events, accEv)
+
+		// Fast path for non-crossing resting orders (skip MatchOutcome + redundant Map lookup).
+		if !wouldCross && canRest {
+			let resting = Order{
+				id: req.id
+				accountId: req.accountId
+				side: req.side
+				priceTicks: req.priceTicks
+				qty: req.qty
+				filledQty: 0
+				seq: orderSeq
+				timestampNs: req.timestampNs
+				stp: req.stp
+				status: .New
+			}
+			try self.InsertRestingOrderKnown(resting, knownPassiveLvlIdx)
+			return .Ok(SubmitResult{
+				orderId: req.id
+				status: .New
+				filledQty: 0
+				remainingQty: req.qty
+				trades: trades
+				events: events
+				rejectReason: .None
+			})
+		}
+
+		// Execute matching loop (skipped for non-crossing IOC orders).
+		var outcome = MatchOutcome{
+			filledQty: 0
+			remainingQty: req.qty
+			cancelledByStp: false
+			stpReason: .StpCancelNewest
+		}
+		if wouldCross {
+			outcome = try self.MatchAgainstOpposing(
+				req.id,
+				req.accountId,
+				req.side,
+				req.orderType,
+				req.priceTicks,
+				req.qty,
+				req.stp,
+				req.timestampNs,
+				trades,
+				events,
+			)
+		}
+
+		if outcome.cancelledByStp {
+			let cEv = BookEvent.Cancelled{
+				seq: self.AllocSeq()
+				orderId: req.id
+				accountId: req.accountId
+				side: req.side
+				priceTicks: req.priceTicks
+				remainingQty: outcome.remainingQty
+				reason: outcome.stpReason
+				timestampNs: req.timestampNs
+			}
+			self.EmitEvent(events, cEv)
+			return .Ok(SubmitResult{
+				orderId: req.id
+				status: .Cancelled
+				filledQty: outcome.filledQty
+				remainingQty: 0
+				trades: trades
+				events: events
+				rejectReason: .None
+			})
+		}
+
+		if outcome.remainingQty == 0 {
+			return .Ok(SubmitResult{
+				orderId: req.id
+				status: .Filled
+				filledQty: outcome.filledQty
+				remainingQty: 0
+				trades: trades
+				events: events
+				rejectReason: .None
+			})
+		}
+
+		// Remaining quantity > 0: rest if GTC or PostOnly, otherwise cancel remainder.
+		if canRest {
+			let status = if outcome.filledQty > 0 {
+				OrderStatus.PartiallyFilled
+			} else {
+				OrderStatus.New
+			}
+			let resting = Order{
+				id: req.id
+				accountId: req.accountId
+				side: req.side
+				priceTicks: req.priceTicks
+				qty: req.qty
+				filledQty: outcome.filledQty
+				seq: orderSeq
+				timestampNs: req.timestampNs
+				stp: req.stp
+				status: status
+			}
+			try self.InsertRestingOrder(resting)
+			return .Ok(SubmitResult{
+				orderId: req.id
+				status: status
+				filledQty: outcome.filledQty
+				remainingQty: outcome.remainingQty
+				trades: trades
+				events: events
+				rejectReason: .None
+			})
+		}
+
+		let cancelReason = match req.orderType {
+			.Market => CancelReason.MarketUnfilled
+			.Limit => CancelReason.IocRemainder
+		}
+		let cEv = BookEvent.Cancelled{
+			seq: self.AllocSeq()
+			orderId: req.id
+			accountId: req.accountId
+			side: req.side
+			priceTicks: req.priceTicks
+			remainingQty: outcome.remainingQty
+			reason: cancelReason
+			timestampNs: req.timestampNs
+		}
+		self.EmitEvent(events, cEv)
+		.Ok(SubmitResult{
+			orderId: req.id
+			status: .Cancelled
+			filledQty: outcome.filledQty
+			remainingQty: 0
+			trades: trades
+			events: events
+			rejectReason: .None
+		})
+	}
+}

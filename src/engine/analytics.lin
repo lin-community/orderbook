@@ -1,0 +1,270 @@
+//! Market data queries (`L2Depth`, `L3OrdersAt`) and exact integer-tick
+//! market impact / VWAP analytics (`EstimateMarketImpact`, `Vwap`) for `OrderBook`.
+
+import orderbook.types {
+	BookError
+	CheckedAddI128
+	L2Level
+	L2Snapshot
+	MarketImpact
+	MulI64ToI128
+	Order
+	Side
+}
+
+def OrderBook {
+	/// Returns the aggregated L2 depth snapshot up to `maxLevels` per side
+	/// (bids descending, asks ascending). Pass `maxLevels <= 0` for empty lists.
+	pub fun L2Depth(self, maxLevels: I64) -> L2Snapshot {
+		if maxLevels <= 0 {
+			return L2Snapshot{ seq: self.LastSeq(); bids: []; asks: [] }
+		}
+		let bidLen = self.bids.sortedLevelIds.Len()
+		let bidCap = if maxLevels < bidLen {
+			maxLevels
+		} else {
+			bidLen
+		}
+		let bidsOut = List[L2Level].WithCapacity(bidCap)
+		var bi = bidLen - 1
+		var taken: I64 = 0
+		for taken < bidCap {
+			let lvl = self.bids.levels[self.bids.sortedLevelIds[bi]]
+			bidsOut.Push(L2Level{
+				priceTicks: lvl.priceTicks
+				totalQty: lvl.totalQty
+				orderCount: lvl.orderCount
+			})
+			bi -= 1
+			taken += 1
+		}
+
+		let askLen = self.asks.sortedLevelIds.Len()
+		let askCap = if maxLevels < askLen {
+			maxLevels
+		} else {
+			askLen
+		}
+		let asksOut = List[L2Level].WithCapacity(askCap)
+		var ai = askLen - 1
+		taken = 0
+		for taken < askCap {
+			let lvl = self.asks.levels[self.asks.sortedLevelIds[ai]]
+			asksOut.Push(L2Level{
+				priceTicks: lvl.priceTicks
+				totalQty: lvl.totalQty
+				orderCount: lvl.orderCount
+			})
+			ai -= 1
+			taken += 1
+		}
+
+		L2Snapshot{ seq: self.LastSeq(); bids: bidsOut; asks: asksOut }
+	}
+
+	/// Returns all resting L3 orders at `(side, priceTicks)` in strict FIFO priority order.
+	pub fun L3OrdersAt(self, side: Side, priceTicks: I64) -> List[Order] {
+		match side {
+			.Buy => match self.bids.priceIndex.Get(priceTicks) {
+				.Some(lvlIdx) => {
+					let lvl = self.bids.levels[lvlIdx]
+					let out = List[Order].WithCapacity(lvl.orderCount)
+					var cur = lvl.head
+					for cur >= 0 {
+						out.Push(self.nodes[cur].order)
+						cur = self.nodes[cur].next
+					}
+					out
+				}
+				.None => []
+			}
+			.Sell => match self.asks.priceIndex.Get(priceTicks) {
+				.Some(lvlIdx) => {
+					let lvl = self.asks.levels[lvlIdx]
+					let out = List[Order].WithCapacity(lvl.orderCount)
+					var cur = lvl.head
+					for cur >= 0 {
+						out.Push(self.nodes[cur].order)
+						cur = self.nodes[cur].next
+					}
+					out
+				}
+				.None => []
+			}
+		}
+	}
+
+	/// Estimates exact integer-tick market impact and VWAP for sweeping `qty` lots on `side`
+	/// (`Side.Buy` sweeps resting asks; `Side.Sell` sweeps resting bids) without mutating the book.
+	pub fun EstimateMarketImpact(self, side: Side, qty: I64) -> MarketImpact ! BookError {
+		if qty <= 0 {
+			return .Err(BookError.New(.InvalidQty, "market impact sweep quantity must be positive"))
+		}
+		let sweepBids = match side {
+			.Buy => false
+			.Sell => true
+		}
+		let pricesLen = if sweepBids {
+			self.bids.sortedLevelIds.Len()
+		} else {
+			self.asks.sortedLevelIds.Len()
+		}
+		if pricesLen == 0 {
+			return .Ok(MarketImpact{
+				side: side
+				requestedQty: qty
+				fillableQty: 0
+				unfilledQty: qty
+				totalNotional: 0i128
+				vwapTicks: 0
+				vwapRemainder: 0
+				bestPriceTicks: 0
+				worstPriceTicks: 0
+				slippageTicks: 0
+				slippageBps: 0
+				levelsConsumed: 0
+				fullyFillable: false
+			})
+		}
+
+		var remaining = qty
+		var fillable: I64 = 0
+		var totalNotional: I128 = 0i128
+		var bestPrice: I64 = 0
+		var worstPrice: I64 = 0
+		var levelsConsumed: I64 = 0
+
+		var idx = pricesLen - 1
+		if sweepBids {
+			let ids = self.bids.sortedLevelIds.AsSlice()
+			let lvls = self.bids.levels.AsSlice()
+			for idx >= 0 && remaining > 0 {
+				let lvl = lvls[ids[idx]]
+				if lvl.totalQty > 0 {
+					let take = if remaining < lvl.totalQty {
+						remaining
+					} else {
+						lvl.totalQty
+					}
+					if levelsConsumed == 0 {
+						bestPrice = lvl.priceTicks
+					}
+					worstPrice = lvl.priceTicks
+					levelsConsumed += 1
+					fillable += take
+					totalNotional = try CheckedAddI128(totalNotional, MulI64ToI128(lvl.priceTicks, take))
+					remaining -= take
+				}
+				idx -= 1
+			}
+		} else {
+			let ids = self.asks.sortedLevelIds.AsSlice()
+			let lvls = self.asks.levels.AsSlice()
+			for idx >= 0 && remaining > 0 {
+				let lvl = lvls[ids[idx]]
+				if lvl.totalQty > 0 {
+					let take = if remaining < lvl.totalQty {
+						remaining
+					} else {
+						lvl.totalQty
+					}
+					if levelsConsumed == 0 {
+						bestPrice = lvl.priceTicks
+					}
+					worstPrice = lvl.priceTicks
+					levelsConsumed += 1
+					fillable += take
+					totalNotional = try CheckedAddI128(totalNotional, MulI64ToI128(lvl.priceTicks, take))
+					remaining -= take
+				}
+				idx -= 1
+			}
+		}
+
+		if fillable == 0 {
+			return .Ok(MarketImpact{
+				side: side
+				requestedQty: qty
+				fillableQty: 0
+				unfilledQty: qty
+				totalNotional: 0i128
+				vwapTicks: 0
+				vwapRemainder: 0
+				bestPriceTicks: 0
+				worstPriceTicks: 0
+				slippageTicks: 0
+				slippageBps: 0
+				levelsConsumed: 0
+				fullyFillable: false
+			})
+		}
+
+		let fill128 = fillable as I128
+		let vwapTicks = (totalNotional / fill128) as I64
+		let vwapRem = (totalNotional % fill128) as I64
+		let refNotional = MulI64ToI128(bestPrice, fillable)
+		let diffNotional = if sweepBids {
+			refNotional - totalNotional
+		} else {
+			totalNotional - refNotional
+		}
+		let slippageTicks = if sweepBids {
+			bestPrice - vwapTicks
+		} else {
+			vwapTicks - bestPrice
+		}
+		let slippageBps = ComputeBps(diffNotional, refNotional)
+
+		.Ok(MarketImpact{
+			side: side
+			requestedQty: qty
+			fillableQty: fillable
+			unfilledQty: remaining
+			totalNotional: totalNotional
+			vwapTicks: vwapTicks
+			vwapRemainder: vwapRem
+			bestPriceTicks: bestPrice
+			worstPriceTicks: worstPrice
+			slippageTicks: slippageTicks
+			slippageBps: slippageBps
+			levelsConsumed: levelsConsumed
+			fullyFillable: remaining == 0
+		})
+	}
+
+	/// Convenience helper returning integer floor VWAP ticks for sweeping `qty` lots on `side`,
+	/// or `.None` if no liquidity is available on the opposing side.
+	pub fun Vwap(self, side: Side, qty: I64) -> ?I64 ! BookError {
+		let imp = try self.EstimateMarketImpact(side, qty)
+		if imp.fillableQty == 0 {
+			return .Ok(.None)
+		}
+		.Ok(.Some(imp.vwapTicks))
+	}
+}
+
+fun ComputeBps(diff: I128, denom: I128) -> I64 {
+	if diff <= 0i128 || denom <= 0i128 {
+		return 0
+	}
+	let limit = I128.MAX / 10000i128
+	if diff <= limit {
+		let bps = diff * 10000i128 / denom
+		if bps > I64.MAX as I128 {
+			I64.MAX
+		} else {
+			bps as I64
+		}
+	} else {
+		let scaledDenom = denom / 10000i128
+		if scaledDenom <= 0i128 {
+			return I64.MAX
+		}
+		let bps = diff / scaledDenom
+		if bps > I64.MAX as I128 {
+			I64.MAX
+		} else {
+			bps as I64
+		}
+	}
+}

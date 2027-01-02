@@ -1,0 +1,144 @@
+//! Deterministic binary snapshot encoder/decoder for `BookSnapshot`.
+
+import orderbook.types { BookError; BookSnapshot; Order }
+
+/// Maximum number of resting orders decoded from a single snapshot frame (OOM guard).
+pub const MAX_DECODE_ORDERS: I64 = 1048576
+
+@NoGC
+@Inline
+fun PackOrder(var dst: Array[U8, 72], o: Order) {
+	PutU64LeBuf(var dst, 0, o.id)
+	PutU64LeBuf(var dst, 8, o.accountId)
+	dst[16] = EncodeSide(o.side)
+	PutU64LeBuf(var dst, 17, o.priceTicks as U64)
+	PutU64LeBuf(var dst, 25, o.qty as U64)
+	PutU64LeBuf(var dst, 33, o.filledQty as U64)
+	PutU64LeBuf(var dst, 41, o.seq)
+	PutU64LeBuf(var dst, 49, o.timestampNs as U64)
+	dst[57] = EncodeStp(o.stp)
+	dst[58] = EncodeStatus(o.status)
+}
+
+fun ReadOrder(var cur: Cursor) -> Order ! BookError {
+	let p = cur.pos
+	if cur.limit - p < ORDER_ENCODED_BYTES {
+		return .Err(BookError.New(.UnexpectedEof, "orderbook codec: unexpected EOF reading Order"))
+	}
+	let buf = cur.buf
+	let id = ReadU64LeAt(buf, p)
+	let accountId = ReadU64LeAt(buf, p + 8)
+	let side = try DecodeSide(buf[p + 16])
+	let priceTicks = ReadU64LeAt(buf, p + 17) as I64
+	let qty = ReadU64LeAt(buf, p + 25) as I64
+	let filledQty = ReadU64LeAt(buf, p + 33) as I64
+	let seq = ReadU64LeAt(buf, p + 41)
+	let timestampNs = ReadU64LeAt(buf, p + 49) as I64
+	let stp = try DecodeStp(buf[p + 57])
+	let status = try DecodeStatus(buf[p + 58])
+	cur.pos = p + ORDER_ENCODED_BYTES
+	.Ok(Order{
+		id: id
+		accountId: accountId
+		side: side
+		priceTicks: priceTicks
+		qty: qty
+		filledQty: filledQty
+		seq: seq
+		timestampNs: timestampNs
+		stp: stp
+		status: status
+	})
+}
+
+/// Encodes a `BookSnapshot` into a deterministic, CRC32-protected binary frame.
+pub fun EncodeSnapshot(snap: BookSnapshot) -> List[U8] {
+	let bidLen = snap.bids.Len()
+	let askLen = snap.asks.Len()
+	let exactBytes = 66 + (bidLen + askLen) * ORDER_ENCODED_BYTES
+	let out = List[U8].WithCapacity(exactBytes)
+	var scratch = Array[U8, 72].Zero()
+	scratch[0] = MAGIC_0
+	scratch[1] = MAGIC_1
+	scratch[2] = MAGIC_2
+	scratch[3] = MAGIC_3
+	scratch[4] = FORMAT_VERSION
+	scratch[5] = PAYLOAD_SNAPSHOT
+	PutU64LeBuf(var scratch, 6, snap.nextSeq)
+	PutU64LeBuf(var scratch, 14, snap.nextOrderSeq)
+	PutU64LeBuf(var scratch, 22, snap.totalVolume.Low())
+	PutU64LeBuf(var scratch, 30, snap.totalVolume.High() as U64)
+	PutU64LeBuf(var scratch, 38, snap.totalTradeCount)
+	PutU64LeBuf(var scratch, 46, bidLen as U64)
+	out.AppendSlice(scratch.AsSlice()[0..54])
+
+	var i: I64 = 0
+	for i < bidLen {
+		PackOrder(var scratch, snap.bids[i])
+		out.AppendSlice(scratch.AsSlice()[0..ORDER_ENCODED_BYTES])
+		i += 1
+	}
+
+	PutU64LeBuf(var scratch, 0, askLen as U64)
+	out.AppendSlice(scratch.AsSlice()[0..8])
+	i = 0
+	for i < askLen {
+		PackOrder(var scratch, snap.asks[i])
+		out.AppendSlice(scratch.AsSlice()[0..ORDER_ENCODED_BYTES])
+		i += 1
+	}
+	FinalizeFrame(out)
+	out
+}
+
+/// Decodes a `BookSnapshot` from a CRC32-protected binary frame.
+pub fun DecodeSnapshot(buf: List[U8]) -> BookSnapshot ! BookError {
+	var cur = try OpenFrame(buf, PAYLOAD_SNAPSHOT)
+	let nextSeq = try cur.ReadU64LE()
+	let nextOrderSeq = try cur.ReadU64LE()
+	let totalVolume = try cur.ReadI128LE()
+	let totalTradeCount = try cur.ReadU64LE()
+
+	let bidCountU64 = try cur.ReadU64LE()
+	if bidCountU64 > MAX_DECODE_ORDERS as U64 {
+		return .Err(BookError.New(.LimitExceeded, "orderbook codec: snapshot bid count exceeds limit"))
+	}
+	let bidCount = bidCountU64 as I64
+	if bidCount > (cur.limit - cur.pos) / ORDER_ENCODED_BYTES {
+		return .Err(BookError.New(.UnexpectedEof, "orderbook codec: truncated snapshot bid orders"))
+	}
+	let bids = List[Order].WithCapacity(bidCount)
+	var i: I64 = 0
+	for i < bidCount {
+		bids.Push(try ReadOrder(var cur))
+		i += 1
+	}
+
+	let askCountU64 = try cur.ReadU64LE()
+	if askCountU64 > MAX_DECODE_ORDERS as U64 {
+		return .Err(BookError.New(.LimitExceeded, "orderbook codec: snapshot ask count exceeds limit"))
+	}
+	let askCount = askCountU64 as I64
+	if bidCount + askCount > MAX_DECODE_ORDERS {
+		return .Err(BookError.New(.LimitExceeded, "orderbook codec: total snapshot orders exceed limit"))
+	}
+	if askCount > (cur.limit - cur.pos) / ORDER_ENCODED_BYTES {
+		return .Err(BookError.New(.UnexpectedEof, "orderbook codec: truncated snapshot ask orders"))
+	}
+	let asks = List[Order].WithCapacity(askCount)
+	i = 0
+	for i < askCount {
+		asks.Push(try ReadOrder(var cur))
+		i += 1
+	}
+
+	try FinishFrame(cur)
+	.Ok(BookSnapshot{
+		nextSeq: nextSeq
+		nextOrderSeq: nextOrderSeq
+		totalVolume: totalVolume
+		totalTradeCount: totalTradeCount
+		bids: bids
+		asks: asks
+	})
+}

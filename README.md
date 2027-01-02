@@ -20,13 +20,13 @@ Pure-Lin, zero-dependency, deterministic integer-tick L2/L3 financial matching e
   - CRC32-IEEE protected binary codec (`EncodeSnapshot`/`DecodeSnapshot`, `EncodeEvent`/`DecodeEvent`, `EncodeEventLog`/`DecodeEventLog`) with strict truncation, enum-tag, limit, and trailing-byte validation.
   - Deterministic `OrderBook.FromSnapshot`, `ApplyEvent`, `ReplayEvents`, and `VerifyInvariants` guaranteeing byte-exact book reconstruction and zero quantity conservation drift.
 
-Built for [Lin](https://github.com/linlang-dev/lin) `>= 0.22.0-rc.1`.
+Built for [Lin](https://github.com/linlang-dev/lin) `>= 0.22.0`.
 
 ## Installation
 
 ```toml
 [dependencies]
-orderbook = { pkg = "lin-community/orderbook", version = "0.1.1" }
+orderbook = { pkg = "lin-community/orderbook", version = "0.1.3" }
 ```
 
 ## Quick Start
@@ -63,27 +63,27 @@ fun Example() -> Unit ! orderbook.BookError {
 
 ## Module Architecture
 
-Root `src/orderbook.lin` re-exports the complete public API via Lin `0.22.0-rc.1` same-package explicit `pub import` declarations:
+Root `src/orderbook.lin` re-exports the complete public API via Lin `0.22.0` same-package explicit `pub import` declarations:
 
-- `orderbook.types`: `BookError`, `BookErrorKind`, checked integer arithmetic (`CheckedAddI64`, `CheckedSubI64`, `CheckedMulI64`, `CheckedAddI128`, `MulI64ToI128`, `SafeMidTicks`), and all domain structs/enums (`Side`, `OrderType`, `TimeInForce`, `StpMode`, `OrderStatus`, `RejectReason`, `CancelReason`, `Order`, `OrderRequest`, `Trade`, `BookEvent`, `SubmitResult`, `CancelResult`, `ModifyResult`, `L2Level`, `L2Snapshot`, `MarketImpact`, `BookSnapshot`).
-- `orderbook.engine`: `OrderBook` matching engine, market data queries, analytics, invariant verification, and deterministic event replay.
-- `orderbook.codec`: CRC32-protected binary serialization (`EncodeSnapshot`, `DecodeSnapshot`, `EncodeEvent`, `DecodeEvent`, `EncodeEventLog`, `DecodeEventLog`).
+- `orderbook.types` (`error.lin`, `math.lin`, `types.lin`, `models.lin`): `BookError`, `BookErrorKind`, checked integer arithmetic (`CheckedAddI64`, `CheckedSubI64`, `CheckedMulI64`, `CheckedAddI128`, `MulI64ToI128`, `SafeMidTicks`), and all domain structs/enums (`Side`, `OrderType`, `TimeInForce`, `StpMode`, `OrderStatus`, `RejectReason`, `CancelReason`, `Order`, `OrderRequest`, `Trade`, `BookEvent`, `SubmitResult`, `CancelResult`, `ModifyResult`, `L2Level`, `L2Snapshot`, `MarketImpact`, `BookSnapshot`).
+- `orderbook.engine` (`side.lin`, `book.lin`, `storage.lin`, `submit.lin`, `modify.lin`, `matching.lin`, `analytics.lin`, `replay.lin`): `OrderBook` matching engine, market data queries, analytics, invariant verification, and deterministic event replay.
+- `orderbook.codec` (`wire.lin`, `tags.lin`, `snapshot.lin`, `codec.lin`): CRC32-protected binary serialization (`EncodeSnapshot`, `DecodeSnapshot`, `EncodeEvent`, `DecodeEvent`, `EncodeEventLog`, `DecodeEventLog`).
 
 ## Performance
 
-Measured with `lin bench . --samples 5 --time 200ms` on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, `--opt speed`, `0 unsafe`, zero floats):
+Measured with `lin bench --opt speed --time 200ms --samples 5 .` on Apple Silicon (`aarch64-macos`, `Lin 0.22.0`, `0 unsafe`, zero floats):
 
-| Benchmark | v0.1.0 Baseline | v0.1.1 Optimized | Speedup | Throughput | B/op | allocs/op |
+| Benchmark | v0.1.0 Baseline | v0.1.3 (Lin 0.22.0) | Speedup | Throughput | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchEncodeSnapshot200` | 319.0 us | **44.8 us** | **7.12×** | 252.5 MB/s | 11.6 KB | 2 |
-| `BenchEncodeEventLog500` | 1.1 ms | **187.3 us** | **5.87×** | 177.3 MB/s | 34.0 KB | 2 |
-| `BenchDecodeEventLog500` | 910.8 us | **205.6 us** | **4.43×** | 161.5 MB/s | 43.0 KB | 2 |
-| `BenchDecodeSnapshot200` | 249.7 us | **60.9 us** | **4.10×** | 185.8 MB/s | 14.2 KB | 4 |
-| `BenchL2Depth20` | 3.0 us | **953.9 ns** | **3.15×** | — | 1.1 KB | 4 |
-| `BenchMarketImpactVwap50` | 4.2 us | **1.6 us** | **2.63×** | — | 0 B | 0 |
-| `BenchSubmitMatchSweep1k` | 1.5 ms | **994.5 us** | **1.51×** | — | 917.7 KB | 3,883 |
-| `BenchModifyAndCancel500` | 724.5 us | **526.9 us** | **1.38×** | — | 282.2 KB | 2,342 |
-| `BenchSubmitPassiveGtc1k` | 978.5 us | **730.6 us** | **1.34×** | — | 458.8 KB | 3,087 |
+| `BenchEncodeSnapshot200` | 319.0 us | **47.3 us** | **6.74×** | 239.2 MB/s | 11.6 KB | 2 |
+| `BenchEncodeEventLog500` | 1.1 ms | **196.3 us** | **5.60×** | 169.1 MB/s | 34.0 KB | 2 |
+| `BenchDecodeSnapshot200` | 249.7 us | **57.5 us** | **4.34×** | 196.8 MB/s | 14.2 KB | 4 |
+| `BenchDecodeEventLog500` | 910.8 us | **212.9 us** | **4.28×** | 155.9 MB/s | 43.0 KB | 2 |
+| `BenchL2Depth20` | 3.0 us | **890.2 ns** | **3.37×** | — | 1.1 KB | 4 |
+| `BenchMarketImpactVwap50` | 4.2 us | **1.4 us** | **3.00×** | — | 0 B | 0 |
+| `BenchSubmitMatchSweep1k` | 1.5 ms | **959.6 us** | **1.56×** | — | 917.7 KB | 3,883 |
+| `BenchModifyAndCancel500` | 724.5 us | **518.8 us** | **1.40×** | — | 282.2 KB | 2,342 |
+| `BenchSubmitPassiveGtc1k` | 978.5 us | **718.0 us** | **1.36×** | — | 458.8 KB | 3,087 |
 
 ## Verification
 
@@ -93,6 +93,7 @@ lin check --deny-warnings --include-tests .
 lin check --target x86_64-linux --deny-warnings --include-tests .
 lin check --target wasm32-wasi --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
 ```
 

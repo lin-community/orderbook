@@ -1,0 +1,212 @@
+//! Intrusive order-node arena allocation, resting queue insertion, O(1) removal,
+//! and snapshot order restoration for `OrderBook`.
+
+import orderbook.types { BookError; CheckedAddI64; CheckedSubI64; Order; OrderStatus }
+
+def OrderBook {
+	@Inline
+	fun AllocNode(var self, order: Order, levelIdx: I64, prev: I64) -> I64 {
+		let node = OrderNode{
+			order: order
+			active: true
+			levelIdx: levelIdx
+			prev: prev
+			next: -1
+		}
+		match self.freeSlots.Pop() {
+			.Some(idx) => {
+				self.nodes[idx] = node
+				idx
+			}
+			.None => {
+				let idx = self.nodes.Len()
+				self.nodes.Push(node)
+				idx
+			}
+		}
+	}
+
+	fun InsertRestingOrder(var self, order: Order) -> Unit ! BookError {
+		self.InsertRestingOrderKnown(order, -2)
+	}
+
+	/// Inserts `order` into its side's FIFO queue.
+	/// `knownLvlIdx`: `>= 0` if already resolved by caller, `-1` if known absent, `-2` to look up.
+	fun InsertRestingOrderKnown(var self, order: Order, knownLvlIdx: I64) -> Unit ! BookError {
+		let rem = order.RemainingQty()
+		if rem <= 0 {
+			return .Err(BookError.New(.InvariantViolation, "cannot insert order with non-positive remaining qty"))
+		}
+		match order.side {
+			.Buy => {
+				let resolvedIdx = if knownLvlIdx >= -1 {
+					knownLvlIdx
+				} else {
+					match self.bids.priceIndex.Get(order.priceTicks) {
+						.Some(li) => li
+						.None => -1
+					}
+				}
+				if resolvedIdx >= 0 {
+					let newTotal = try CheckedAddI64(self.bids.levels[resolvedIdx].totalQty, rem)
+					let oldTail = self.bids.levels[resolvedIdx].tail
+					let idx = self.AllocNode(order, resolvedIdx, oldTail)
+					self.orderIndex.Set(order.id, idx)
+					if oldTail >= 0 {
+						self.nodes[oldTail].next = idx
+					} else {
+						self.bids.levels[resolvedIdx].head = idx
+					}
+					self.bids.levels[resolvedIdx].tail = idx
+					self.bids.levels[resolvedIdx].totalQty = newTotal
+					self.bids.levels[resolvedIdx].orderCount += 1
+				} else {
+					let idx = self.AllocNode(order, -1, -1)
+					let lvlIdx = self.bids.AllocLevel(PriceLevel{
+						priceTicks: order.priceTicks
+						head: idx
+						tail: idx
+						totalQty: rem
+						orderCount: 1
+						active: true
+					})
+					self.nodes[idx].levelIdx = lvlIdx
+					self.orderIndex.Set(order.id, idx)
+					self.bids.priceIndex.Set(order.priceTicks, lvlIdx)
+					self.bids.InsertPriceLevel(order.priceTicks, lvlIdx)
+				}
+			}
+			.Sell => {
+				let resolvedIdx = if knownLvlIdx >= -1 {
+					knownLvlIdx
+				} else {
+					match self.asks.priceIndex.Get(order.priceTicks) {
+						.Some(li) => li
+						.None => -1
+					}
+				}
+				if resolvedIdx >= 0 {
+					let newTotal = try CheckedAddI64(self.asks.levels[resolvedIdx].totalQty, rem)
+					let oldTail = self.asks.levels[resolvedIdx].tail
+					let idx = self.AllocNode(order, resolvedIdx, oldTail)
+					self.orderIndex.Set(order.id, idx)
+					if oldTail >= 0 {
+						self.nodes[oldTail].next = idx
+					} else {
+						self.asks.levels[resolvedIdx].head = idx
+					}
+					self.asks.levels[resolvedIdx].tail = idx
+					self.asks.levels[resolvedIdx].totalQty = newTotal
+					self.asks.levels[resolvedIdx].orderCount += 1
+				} else {
+					let idx = self.AllocNode(order, -1, -1)
+					let lvlIdx = self.asks.AllocLevel(PriceLevel{
+						priceTicks: order.priceTicks
+						head: idx
+						tail: idx
+						totalQty: rem
+						orderCount: 1
+						active: true
+					})
+					self.nodes[idx].levelIdx = lvlIdx
+					self.orderIndex.Set(order.id, idx)
+					self.asks.priceIndex.Set(order.priceTicks, lvlIdx)
+					self.asks.InsertPriceLevel(order.priceTicks, lvlIdx)
+				}
+			}
+		}
+		.Ok(.())
+	}
+
+	fun RemoveNodeByIndex(var self, idx: I64) -> Unit ! BookError {
+		if !self.nodes[idx].active {
+			return .Err(BookError.New(.InvariantViolation, "attempt to remove inactive node"))
+		}
+		let order = self.nodes[idx].order
+		let rem = order.RemainingQty()
+		let lvlIdx = self.nodes[idx].levelIdx
+		let prevIdx = self.nodes[idx].prev
+		let nextIdx = self.nodes[idx].next
+
+		if prevIdx >= 0 {
+			self.nodes[prevIdx].next = nextIdx
+		}
+		if nextIdx >= 0 {
+			self.nodes[nextIdx].prev = prevIdx
+		}
+
+		match order.side {
+			.Buy => {
+				if lvlIdx < 0 || lvlIdx >= self.bids.levels.Len() || !self.bids.levels[lvlIdx].active {
+					return .Err(BookError.New(.InvariantViolation, "missing bid level on remove"))
+				}
+				if self.bids.levels[lvlIdx].head == idx {
+					self.bids.levels[lvlIdx].head = nextIdx
+				}
+				if self.bids.levels[lvlIdx].tail == idx {
+					self.bids.levels[lvlIdx].tail = prevIdx
+				}
+				self.bids.levels[lvlIdx].totalQty = try CheckedSubI64(self.bids.levels[lvlIdx].totalQty, rem)
+				self.bids.levels[lvlIdx].orderCount -= 1
+				if self.bids.levels[lvlIdx].orderCount <= 0 {
+					_ = self.bids.priceIndex.Delete(order.priceTicks)
+					self.bids.RemovePrice(order.priceTicks)
+					self.bids.FreeLevel(lvlIdx)
+				}
+			}
+			.Sell => {
+				if lvlIdx < 0 || lvlIdx >= self.asks.levels.Len() || !self.asks.levels[lvlIdx].active {
+					return .Err(BookError.New(.InvariantViolation, "missing ask level on remove"))
+				}
+				if self.asks.levels[lvlIdx].head == idx {
+					self.asks.levels[lvlIdx].head = nextIdx
+				}
+				if self.asks.levels[lvlIdx].tail == idx {
+					self.asks.levels[lvlIdx].tail = prevIdx
+				}
+				self.asks.levels[lvlIdx].totalQty = try CheckedSubI64(self.asks.levels[lvlIdx].totalQty, rem)
+				self.asks.levels[lvlIdx].orderCount -= 1
+				if self.asks.levels[lvlIdx].orderCount <= 0 {
+					_ = self.asks.priceIndex.Delete(order.priceTicks)
+					self.asks.RemovePrice(order.priceTicks)
+					self.asks.FreeLevel(lvlIdx)
+				}
+			}
+		}
+
+		self.nodes[idx].active = false
+		self.nodes[idx].levelIdx = -1
+		self.nodes[idx].prev = -1
+		self.nodes[idx].next = -1
+		_ = self.orderIndex.Delete(order.id)
+		self.freeSlots.Push(idx)
+		.Ok(.())
+	}
+
+	fun RestoreOrder(var self, o: Order) -> Unit ! BookError {
+		if o.id == 0u64 {
+			return .Err(BookError.New(.InvalidOrderId, "snapshot order id must be non-zero"))
+		}
+		if o.priceTicks <= 0 {
+			return .Err(BookError.New(.InvalidPrice, "snapshot order priceTicks must be positive"))
+		}
+		if o.qty <= 0 || o.filledQty < 0 || o.filledQty >= o.qty {
+			return .Err(BookError.New(.InvalidQty, "snapshot order has invalid qty/filledQty"))
+		}
+		if o.seq == 0u64 || o.seq >= self.nextOrderSeq {
+			return .Err(BookError.New(.InvariantViolation, "snapshot order seq out of range"))
+		}
+		if self.orderIndex.Has(o.id) {
+			return .Err(BookError.New(.DuplicateOrderId, "duplicate order id in snapshot"))
+		}
+		let expectedStatus = if o.filledQty > 0 {
+			OrderStatus.PartiallyFilled
+		} else {
+			OrderStatus.New
+		}
+		if !o.status.Eq(expectedStatus) {
+			return .Err(BookError.New(.InvariantViolation, "snapshot order status inconsistent with filledQty"))
+		}
+		self.InsertRestingOrder(o)
+	}
+}

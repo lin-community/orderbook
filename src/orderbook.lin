@@ -1,6 +1,6 @@
 //! `orderbook` root facade re-exporting all public domain types, checked integer math,
 //! L3 Price-Time Priority matching engine (`OrderBook`), and deterministic binary codec
-//! via explicit same-package `pub import` declarations (`Lin 0.22.0-rc.1`).
+//! via explicit same-package `pub import` declarations (`Lin 0.22.0`).
 //!
 //! Submodules (strict acyclic DAG):
 //! - `orderbook.types`: errors, checked integer math, order/event/snapshot/market-data types
